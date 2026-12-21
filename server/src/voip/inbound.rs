@@ -292,7 +292,17 @@ pub async fn sweep_unanswered(
     // their two minutes. Without it the second pass would replay the prompt for ever,
     // because a call taking a message is still unanswered and still has a deadline.
     let due: Vec<UnansweredRow> = sqlx::query_as(
-        "SELECT id, provider_leg_ids, no_answer_action, missed, c.target_language,
+        "SELECT id, provider_leg_ids,
+                -- A call that arrived while the office was closed follows the hours'
+                -- own `closed_action`; every other unanswered call follows the routing.
+                COALESCE(
+                    CASE WHEN c.failure_reason = 'outside_business_hours'
+                         THEN (SELECT h.closed_action FROM voip_business_hours h
+                                WHERE h.number_id = c.inbound_number_id)
+                    END,
+                    no_answer_action
+                ) AS no_answer_action,
+                missed, c.target_language,
                 COALESCE(s.recording_enabled, FALSE) AS org_allows_recording
            FROM voip_calls c
            LEFT JOIN LATERAL (
@@ -372,6 +382,20 @@ pub async fn sweep_unanswered(
         // gets its callers hung up on, not taped. The asymmetry is `disclosure`'s:
         // a message not taken is a lost feature, a message taken without permission is an
         // incident with a regulator attached.
+        // `forward` is configurable but not executable yet: moving a live caller onto
+        // another carrier leg costs money the call's hold was never sized for. The caller
+        // is released like a refusal, but the record says WHY, so an operator who chose
+        // forward sees "forward_not_supported" in the missed-call list instead of a plain
+        // "no answer" and a day of debugging the router.
+        if action.as_deref() == Some("forward") {
+            tracing::warn!(call = %call_id, "forward is not executed: hanging up instead");
+            sqlx::query(
+                "UPDATE voip_calls SET failure_reason = 'forward_not_supported' WHERE id = $1",
+            )
+            .bind(call_id)
+            .execute(pool)
+            .await?;
+        }
         let capture_allowed = org_allows_recording && deployment_allows_recording;
         let leaves_a_message = action.as_deref() == Some("voicemail") && capture_allowed;
         if action.as_deref() == Some("voicemail") && !capture_allowed {
@@ -387,6 +411,11 @@ pub async fn sweep_unanswered(
         for leg in &legs {
             let leg_id = crate::telephony::LegId::new(leg.clone());
             if leaves_a_message {
+                // The line was NOT answered at admission (the caller heard ringing, not a
+                // connected call, while a person was being rung). Taking a message needs a
+                // connected line, so it is answered now. An error is expected and harmless
+                // if the carrier already considers it answered.
+                let _ = provider.answer(&leg_id).await;
                 // Say so, then record. The caller is told what is about to happen before
                 // it happens — the same rule the consent announcement follows, and for the
                 // same reason: somebody being recorded is owed the sentence beforehand.
@@ -477,7 +506,7 @@ pub fn ring_deadline(seconds: i32) -> chrono::DateTime<Utc> {
 pub async fn admit(
     state: &crate::AppState,
     pool: &crate::db::Pool,
-    provider: &dyn TelephonyProvider,
+    _provider: &dyn TelephonyProvider,
     leg: &crate::telephony::LegId,
     from_raw: &str,
     to_raw: &str,
@@ -641,9 +670,11 @@ pub async fn admit(
         .park_peer(peer, call_id, number.org_id, None, &engine_id, &language);
     guard.disarm();
 
-    if let Err(e) = provider.answer(leg).await {
-        tracing::error!(call = %call_id, "inbound answer failed: {e:?}");
-    }
+    // The leg is deliberately NOT answered here. An answered line stops ringing at the
+    // caller's end and starts the carrier's billing clock; a business that nobody picks up
+    // would pay for a connected call that nobody was on, and a caller sent to a closed
+    // "refuse" would have been connected only to be hung up on. The line is answered when a
+    // person claims the call (`answer_inbound`), or when the sweep takes a message.
 
     if open {
         ring_users(
