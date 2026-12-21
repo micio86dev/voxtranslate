@@ -1917,6 +1917,98 @@ async fn the_operator_keypad_sends_digits_only_on_a_connected_call() {
     );
 }
 
+async fn audit_actions(srv: &Server, org: Uuid) -> Vec<(String, serde_json::Value)> {
+    // The audit write is fire-and-forget; give it a moment instead of racing it.
+    for _ in 0..20 {
+        let rows: Vec<(String, serde_json::Value)> =
+            sqlx::query_as("SELECT action, metadata FROM audit_logs WHERE org_id = $1")
+                .bind(org)
+                .fetch_all(&srv.pool)
+                .await
+                .unwrap();
+        if !rows.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            return sqlx::query_as("SELECT action, metadata FROM audit_logs WHERE org_id = $1")
+                .bind(org)
+                .fetch_all(&srv.pool)
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    Vec::new()
+}
+
+#[tokio::test]
+async fn keys_pressed_and_hangups_are_audited_without_recording_the_digits() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    let call = make_call(&srv, org, owner).await;
+    sqlx::query("UPDATE voip_calls SET status = 'bridged', provider_leg_ids = ARRAY['leg-aud'] WHERE id = $1")
+        .bind(call)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    post_dtmf(&srv, &jwt, org, call, "4821#").await;
+    client()
+        .post(format!(
+            "{}/api/business/organizations/{org}/voip/calls/{call}/hangup",
+            base(&srv)
+        ))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap();
+
+    let rows = audit_actions(&srv, org).await;
+    let dtmf = rows.iter().find(|(a, _)| a == "voip.call.dtmf_sent");
+    assert!(dtmf.is_some(), "no audit for the keypad: {rows:?}");
+    assert!(
+        !serde_json::to_string(&rows).unwrap().contains("4821"),
+        "the digits were written to the audit trail"
+    );
+    assert!(rows.iter().any(|(a, _)| a == "voip.call.hangup_requested"));
+}
+
+#[tokio::test]
+async fn recording_retention_is_configurable_validated_and_not_clobbered_by_an_omitted_field() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    let url = format!(
+        "{}/api/business/organizations/{org}/voip/settings",
+        base(&srv)
+    );
+    let put = |body: Value| {
+        let (url, jwt) = (url.clone(), jwt.clone());
+        async move {
+            client()
+                .put(url)
+                .bearer_auth(jwt)
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+
+    let ok = put(json!({ "enabled": true, "recording_retention_days": 30 })).await;
+    assert_eq!(ok.status(), StatusCode::OK);
+    let body: Value = ok.json().await.unwrap();
+    assert_eq!(body["recording_retention_days"], json!(30), "{body}");
+
+    // A save that does not mention retention must not reset it.
+    let again: Value = put(json!({ "enabled": true })).await.json().await.unwrap();
+    assert_eq!(again["recording_retention_days"], json!(30), "{again}");
+
+    // Nonsense is refused rather than stored.
+    for bad in [-1, 3651] {
+        let r = put(json!({ "enabled": true, "recording_retention_days": bad })).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{bad}");
+    }
+}
+
 #[tokio::test]
 async fn another_orgs_member_cannot_press_keys_on_a_call() {
     let srv = srv!();

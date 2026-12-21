@@ -513,6 +513,17 @@ pub async fn diagnostics(
         q.to.clone()
     };
     let dest = E164::parse(&raw_to).map_err(|e| err_response(VoipError::BadNumber(e)))?;
+    // The diagnostics expose carrier rates and routing; who looked is part of the record.
+    // The destination is masked: an audit trail must not become a second address book.
+    crate::business::audit::log_audit_event(
+        pool,
+        org_id,
+        user.user_id,
+        "voip.diagnostics.viewed",
+        "organization",
+        org_id,
+        json!({ "destination": dest.masked() }),
+    );
     let origin = origin_digits(
         pool,
         org_id,
@@ -1488,6 +1499,16 @@ pub async fn answer_inbound(
         }
     }
 
+    crate::business::audit::log_audit_event(
+        pool,
+        org_id,
+        user.user_id,
+        "voip.call.answered",
+        "voip_call",
+        call_id,
+        json!({ "direction": "inbound" }),
+    );
+
     Ok(Json(json!({ "room": room })).into_response())
 }
 
@@ -1523,6 +1544,16 @@ pub async fn hangup(
         // that race must not stop us tearing down the other.
         let _ = provider.hangup(&crate::telephony::LegId::new(leg)).await;
     }
+
+    crate::business::audit::log_audit_event(
+        pool,
+        org_id,
+        user.user_id,
+        "voip.call.hangup_requested",
+        "voip_call",
+        call_id,
+        json!({}),
+    );
 
     // The authoritative state change comes from the hangup webhook. Marking it here would
     // race the provider and could settle a call that is still connected.
@@ -1595,6 +1626,16 @@ pub async fn send_dtmf(
     }
     // The digits are not logged: they can be a PIN.
     tracing::info!(%call_id, count = digits.len(), "operator sent DTMF");
+    // That keys were pressed, never WHICH: digits can be a PIN or a card number.
+    crate::business::audit::log_audit_event(
+        pool,
+        org_id,
+        user.user_id,
+        "voip.call.dtmf_sent",
+        "voip_call",
+        call_id,
+        json!({ "count": digits.chars().count() }),
+    );
     Ok(Json(json!({ "sent": true })).into_response())
 }
 
@@ -1609,6 +1650,16 @@ pub async fn get_settings(
     let s = service::load_org_settings(pool, org_id)
         .await
         .map_err(db_err)?;
+    // `None` and `0` both mean "keep until an admin deletes it": the purge only acts on a
+    // positive number of days.
+    let retention: Option<i32> = sqlx::query_scalar(
+        "SELECT recording_retention_days FROM voip_org_settings WHERE org_id = $1",
+    )
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(db_err)?
+    .flatten();
     Ok(Json(json!({
         "enabled": s.policy.enabled,
         "home_country": s.home_country,
@@ -1625,6 +1676,7 @@ pub async fn get_settings(
         "max_concurrent_per_org": s.policy.max_concurrent_per_org,
         "default_engine_id": s.default_engine_id,
         "require_project": s.require_project,
+        "recording_retention_days": retention,
     }))
     .into_response())
 }
@@ -1663,6 +1715,10 @@ pub struct SettingsBody {
     default_engine_id: Option<String>,
     #[serde(default)]
     require_project: bool,
+    /// How long a call recording is kept. Omitted = unchanged; `0` = keep until deleted by
+    /// hand; otherwise 1..=3650 days, after which the retention sweep purges it.
+    #[serde(default)]
+    recording_retention_days: Option<i32>,
 }
 
 fn yes() -> bool {
@@ -1738,15 +1794,23 @@ pub async fn put_settings(
         .map(|c| c.to_uppercase())
         .collect();
 
+    if body
+        .recording_retention_days
+        .is_some_and(|d| !(0..=3650).contains(&d))
+    {
+        return Err(refuse(StatusCode::BAD_REQUEST, "bad_retention"));
+    }
+
     sqlx::query(
         "INSERT INTO voip_org_settings
             (org_id, enabled, home_country, allowed_countries, blocked_countries,
              allow_international, consent_policy, consent_refused_action, recording_enabled,
              transcription_enabled, ai_analysis_enabled, max_call_minutes,
              max_concurrent_per_user, max_concurrent_per_org, default_engine_id,
-             require_project)
+             require_project, recording_retention_days)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,
-                 COALESCE($12, 60), COALESCE($13, 2), COALESCE($14, 10), $15, $16)
+                 COALESCE($12, 60), COALESCE($13, 2), COALESCE($14, 10), $15, $16,
+                 COALESCE($17, 90))
          ON CONFLICT (org_id) DO UPDATE SET
             enabled = EXCLUDED.enabled,
             home_country = EXCLUDED.home_country,
@@ -1763,6 +1827,7 @@ pub async fn put_settings(
             max_concurrent_per_org = EXCLUDED.max_concurrent_per_org,
             default_engine_id = EXCLUDED.default_engine_id,
             require_project = EXCLUDED.require_project,
+            recording_retention_days = COALESCE($17, voip_org_settings.recording_retention_days),
             updated_at = now()",
     )
     .bind(org_id)
@@ -1788,6 +1853,7 @@ pub async fn put_settings(
     .bind(body.max_concurrent_per_org)
     .bind(body.default_engine_id.as_deref())
     .bind(body.require_project)
+    .bind(body.recording_retention_days)
     .execute(pool)
     .await
     .map_err(db_err)?;
@@ -1804,6 +1870,7 @@ pub async fn put_settings(
             "recording_enabled": body.recording_enabled,
             "transcription_enabled": body.transcription_enabled,
             "consent_policy": policy.as_str(),
+            "recording_retention_days": body.recording_retention_days,
         }),
     );
 
