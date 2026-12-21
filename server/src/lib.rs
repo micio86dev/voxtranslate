@@ -195,6 +195,14 @@ pub struct AppState {
     pub translation_cache: Option<Arc<TranslationCache>>,
     /// Postgres pool — `Some` only when auth/billing is configured.
     pub pool: Option<Pool>,
+    /// The database WAS configured but could not be reached at boot, so the server fell
+    /// back to guest-only. Distinct from "never configured" (local dev): in that case there
+    /// are no accounts to require, here there are and nobody can prove they hold one.
+    pub db_degraded: bool,
+    /// Kept across the degraded fallback, which nulls `config.billing`: the guest speaking
+    /// cap (minutes) and the meter tick (seconds). Without them an outage would lift the
+    /// cap for every guest, at the operator's expense. `None` outside the fallback.
+    pub degraded_guest_cap: Option<(Option<u64>, u64)>,
     /// Credit ledger service — `Some` only when auth/billing is configured.
     pub billing: Option<BillingService>,
     /// Trust & safety + GDPR service — `Some` only when the database is configured.
@@ -317,6 +325,24 @@ async fn connect_translation_cache(config: &Config) -> Option<Arc<TranslationCac
 }
 
 impl AppState {
+    /// The guest speaking cap in minutes, from the live billing config or, during a database
+    /// outage, from what was kept when the fallback dropped it.
+    pub fn guest_max_minutes(&self) -> Option<u64> {
+        self.config
+            .billing
+            .as_ref()
+            .and_then(|b| b.guest_max_minutes)
+            .or_else(|| self.degraded_guest_cap.and_then(|(cap, _)| cap))
+    }
+
+    /// Whether public rooms must refuse anonymous guests. True on a real deployment (the DB
+    /// is connected) AND when the DB failed at boot: a database outage must never turn into
+    /// "public rooms admit strangers", because the account is what moderation hangs on.
+    /// Only a deployment that never had a database (local dev) lets guests in.
+    pub fn public_rooms_need_account(&self) -> bool {
+        self.pool.is_some() || self.db_degraded
+    }
+
     /// Build state from a [`Config`] **without** touching the database or the
     /// translation cache. The pool and `translation_cache` stay `None`; use
     /// [`AppState::init`] to connect + migrate (and lazily connect DragonflyDB)
@@ -490,6 +516,8 @@ impl AppState {
             embeddings,
             translation_cache,
             pool: None,
+            db_degraded: false,
+            degraded_guest_cap: None,
             billing: None,
             safety: None,
             transcripts: None,
@@ -611,7 +639,7 @@ pub fn app(state: AppState) -> Router {
     // (`APP_BASE_URL` + `DASHBOARD_BASE_URL`) so a missing `ALLOWED_ORIGINS` can't
     // silently leave the API open to every origin.
     let mut allowed = state.config.allowed_origins.clone();
-    if allowed.is_empty() && state.config.billing.is_some() {
+    if allowed.is_empty() && (state.config.billing.is_some() || state.db_degraded) {
         allowed = [
             state.config.app_base_url.clone(),
             state.config.dashboard_base_url.clone(),
@@ -1101,9 +1129,16 @@ pub async fn serve() {
                 "billing/database init failed ({e}); falling back to GUEST-ONLY mode \
                  — check DATABASE_URL (Supabase: use the IPv4 connection pooler)"
             );
+            let kept = config
+                .billing
+                .as_ref()
+                .map(|b| (b.guest_max_minutes, b.pricing.usage_update_interval));
             let mut guest = config;
             guest.billing = None;
-            AppState::new(guest)
+            let mut degraded = AppState::new(guest);
+            degraded.db_degraded = true;
+            degraded.degraded_guest_cap = kept;
+            degraded
         }
     };
 
@@ -1526,11 +1561,17 @@ fn spawn_meter(
     rate_per_second: f64,
     scale_by_target_count: bool,
 ) -> Option<oneshot::Sender<()>> {
-    let billing_cfg = state.config.billing.as_ref()?;
-    let interval = billing_cfg.pricing.usage_update_interval;
+    let billing_cfg = state.config.billing.as_ref();
+    let interval = match (billing_cfg, state.degraded_guest_cap) {
+        (Some(b), _) => b.pricing.usage_update_interval,
+        (None, Some((_, tick))) => tick,
+        (None, None) => return None,
+    };
 
     // Somebody is paying — the speaker themselves, or the org sponsoring the room.
-    if let (Some(payer), Some(svc)) = (payer, state.billing.as_ref()) {
+    if let (Some(payer), Some(svc), Some(billing_cfg)) =
+        (payer, state.billing.as_ref(), billing_cfg)
+    {
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let cfg = MeterConfig {
             interval_secs: interval,
@@ -1801,7 +1842,7 @@ async fn handle_peer(socket: WebSocket, params: WsParams, state: AppState, clien
     // Back out of the room we just joined and close. This runs before any
     // RoomJoined/PeerJoined is emitted and before the usage/transcript session is
     // created, so the only cleanup needed is removing the freshly-added peer.
-    if room_public && billed_user.is_none() && state.pool.is_some() {
+    if room_public && billed_user.is_none() && state.public_rooms_need_account() {
         state.rooms.remove(&room, &id, conn);
         tracing::info!(
             %room, %name, created = room_created,
@@ -1996,11 +2037,7 @@ async fn handle_peer(socket: WebSocket, params: WsParams, state: AppState, clien
 
     // Guest speaking-time cap (cumulative across bursts), if configured.
     let guest_cap_secs = crate::usage::guest_cap_secs(
-        state
-            .config
-            .billing
-            .as_ref()
-            .and_then(|b| b.guest_max_minutes),
+        state.guest_max_minutes(),
         billed_user.is_none(),
         sponsor_org.is_some(),
     );
@@ -2103,6 +2140,17 @@ async fn handle_peer(socket: WebSocket, params: WsParams, state: AppState, clien
                         }
                     }
                     Message::Text(t) => match serde_json::from_str::<ClientMessage>(t.as_str()) {
+                        // A guest who has spent the whole allowance gets no new speaking
+                        // session: without this a client that ignores `balance_exhausted`
+                        // restarts and is handed another interval each time.
+                        Ok(ClientMessage::Start)
+                            if crate::usage::guest_cap_reached(
+                                guest_cap_secs,
+                                guest_spent.as_ref(),
+                            ) =>
+                        {
+                            let _ = out_tx.send(ServerMessage::BalanceExhausted.to_json());
+                        }
                         Ok(ClientMessage::Start) => {
                             if state.config.listener_pays {
                                 // Listener-pays (spec 0099): run EVERY engine the room's
@@ -2323,7 +2371,7 @@ async fn handle_peer(socket: WebSocket, params: WsParams, state: AppState, clien
                                 // Billed listeners keep their connection-long meter (they pay
                                 // for receiving, not speaking); only the guest speaking-time
                                 // meter is per-Start.
-                                if billed_user.is_none() {
+                                if payer.is_none() {
                                     if let Some(c) = meter_cancel.take() {
                                         let _ = c.send(());
                                     }
@@ -2661,7 +2709,16 @@ async fn handle_peer(socket: WebSocket, params: WsParams, state: AppState, clien
             }
             _ = exhaust_rx.recv() => {
                 meter_cancel = None; // stop billing in both models
-                if state.config.listener_pays {
+                if state.config.listener_pays
+                    && crate::usage::guest_cap_reached(guest_cap_secs, guest_spent.as_ref())
+                {
+                    // A GUEST ran out of allowance. The credit-downgrade below is for a
+                    // paying listener; a guest has no cheaper tier, so the only server-side
+                    // enforcement is to stop their audio. Relying on the client to stop
+                    // capturing leaves a modified client translating on the operator's bill.
+                    audio_feeds.clear();
+                    state.rooms.set_speaking(&room, &id, false);
+                } else if state.config.listener_pays {
                     // Listener-pays (spec 0099): THIS listener ran out of credit for what
                     // they RECEIVE. Drop them to the (free) default engine so translation
                     // continues, and notify just them. We do NOT stop their speaking —
@@ -2956,6 +3013,27 @@ mod tests {
     };
     use axum::http::HeaderMap;
     use uuid::Uuid;
+
+    #[test]
+    fn a_database_outage_at_boot_does_not_open_public_rooms_to_guests() {
+        use super::AppState;
+        let cfg = crate::config::Config::test_with_billing("", "x".repeat(32).as_str(), 0.0);
+        // Local dev: no database was ever configured, so there are no accounts to require.
+        let dev = AppState::new(cfg.clone());
+        assert!(!dev.public_rooms_need_account());
+        // The database WAS configured and failed at boot: still account-only.
+        let mut degraded = AppState::new(cfg);
+        degraded.db_degraded = true;
+        assert!(
+            degraded.public_rooms_need_account(),
+            "an outage must not admit anonymous strangers to public rooms"
+        );
+        // …and must not lift the guest speaking cap, which lives in the billing config the
+        // fallback drops.
+        degraded.degraded_guest_cap = Some((Some(10), 5));
+        assert_eq!(degraded.guest_max_minutes(), Some(10));
+        assert_eq!(dev.guest_max_minutes(), None);
+    }
 
     // `translate_text` is the Enhanced (client-direct) listener's translation hop.
     // It spends Groq money, so entitlement is checked before anything is spawned.
