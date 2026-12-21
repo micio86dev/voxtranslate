@@ -750,6 +750,92 @@ async fn the_recording_route_is_tenant_scoped_like_call_detail() {
 }
 
 #[tokio::test]
+async fn a_released_number_is_not_listed_unless_asked_for() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    let live = format!("+34{}", rand_suffix());
+    let gone = format!("+34{}", rand_suffix());
+    for (e164, status) in [(live.as_str(), "active"), (gone.as_str(), "released")] {
+        sqlx::query(
+            "INSERT INTO voip_numbers (org_id, provider, e164, country, label, status)
+             VALUES ($1, 'mock', $2, 'ES', 'n', $3)",
+        )
+        .bind(org)
+        .bind(e164)
+        .bind(status)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    }
+    let list = |extra: &'static str| {
+        let url = format!(
+            "{}/api/business/organizations/{org}/voip/numbers{extra}",
+            base(&srv)
+        );
+        let jwt = jwt.clone();
+        async move {
+            let body: Value = client()
+                .get(url)
+                .bearer_auth(&jwt)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            body["numbers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|n| n["e164"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        }
+    };
+    let default = list("").await;
+    assert!(default.contains(&live) && !default.contains(&gone), "{default:?}");
+    let all = list("?include_released=true").await;
+    assert!(all.contains(&live) && all.contains(&gone), "{all:?}");
+}
+
+#[tokio::test]
+async fn analytics_count_the_calls_and_spend_is_net_of_the_hold_refund() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    let _a = make_call(&srv, org, owner).await;
+    let _b = make_call(&srv, org, owner).await;
+    // A 100-credit hold, 60 of which went back when the call ended short.
+    for (kind, amount) in [("voip_hold", -100i32), ("voip_hold_release", 60)] {
+        sqlx::query(
+            "INSERT INTO organization_credits_transactions (org_id, type, amount)
+             VALUES ($1, $2, $3)",
+        )
+        .bind(org)
+        .bind(kind)
+        .bind(amount)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    }
+    let body: Value = client()
+        .get(format!(
+            "{}/api/business/organizations/{org}/voip/analytics?days=30",
+            base(&srv)
+        ))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["totals"]["calls"], json!(2), "{body}");
+    assert_eq!(body["totals"]["outbound"], json!(2), "{body}");
+    assert_eq!(body["telephony_credits_spent"], json!(40), "{body}");
+}
+
+#[tokio::test]
 async fn the_numbers_list_is_scoped_to_the_org_and_carries_its_verification_state() {
     // Spec 0112 R3. The dialer's caller-id select shipped with a single hardcoded
     // "default" option because nothing served the org's own numbers. This lists the

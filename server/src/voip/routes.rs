@@ -1095,10 +1095,19 @@ struct NumberRow {
 /// The numbers are returned in full. R23's masking rule is about the **recipient's**
 /// number in logs and lists; these belong to the organisation asking for them, and a
 /// caller id you cannot read is not a caller id you can choose.
+#[derive(Debug, Default, Deserialize)]
+pub struct NumbersQuery {
+    /// Give-backs are kept as rows (the history of what the org owned) but are not part of
+    /// its working inventory, so they are hidden unless asked for.
+    #[serde(default)]
+    include_released: bool,
+}
+
 pub async fn numbers(
     State(state): State<AppState>,
     user: AuthUser,
     Path(org_id): Path<Uuid>,
+    Query(q): Query<NumbersQuery>,
 ) -> Result<Response, Response> {
     let pool = require_pool(&state)?;
     require_role(pool, org_id, user.user_id, MEMBER).await?;
@@ -1108,10 +1117,11 @@ pub async fn numbers(
                 verification_status, status, status_reason, regulatory_requirement,
                 customer_monthly_usd, next_renewal_at
          FROM voip_numbers
-         WHERE org_id = $1
+         WHERE org_id = $1 AND ($2 OR status <> 'released')
          ORDER BY is_default DESC, created_at",
     )
     .bind(org_id)
+    .bind(q.include_released)
     .fetch_all(pool)
     .await
     .map_err(db_err)?;
