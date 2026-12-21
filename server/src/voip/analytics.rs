@@ -158,7 +158,8 @@ pub async fn summary(
     .map_err(db_err)?;
 
     // The ledger, not the calls. `credits_consumed` on a call is what the CALL metered;
-    // this is what the organisation actually paid, and it includes the number purchases
+    // this is what the organisation actually paid — holds NET of the refund of what a
+    // call did not use (`voip_hold_release`, a positive amount) — and it includes the number purchases
     // and renewals a call row knows nothing about. Two different questions, answered
     // separately rather than added into one number that means neither.
     let telephony_spend: i64 = sqlx::query_scalar(
@@ -166,8 +167,8 @@ pub async fn summary(
            FROM organization_credits_transactions
           WHERE org_id = $1
             AND created_at >= now() - make_interval(days => $2::int)
-            AND type IN ('voip_hold', 'voip_overage', 'voip_number_purchase',
-                         'voip_number_renewal')",
+            AND type IN ('voip_hold', 'voip_hold_release', 'voip_overage',
+                         'voip_number_purchase', 'voip_number_renewal')",
     )
     .bind(org_id)
     .bind(days as i32)
