@@ -29,7 +29,8 @@ use crate::middleware::AuthUser;
 use crate::telephony::{WebhookHeaders, E164};
 use crate::voip::service::{self, DialOptions, VoipError};
 use crate::voip::{
-    analytics as voip_analytics, consent, contacts, numbers as number_mgmt, regulatory, webhook,
+    analytics as voip_analytics, consent, contacts, numbers as number_mgmt, pricing, regulatory,
+    webhook,
 };
 use crate::AppState;
 
@@ -437,7 +438,34 @@ pub async fn quote(
         &opts.target_language,
     );
 
+    let bd = world
+        .rate
+        .as_ref()
+        .map(|r| pricing::breakdown(&q, r.raw_cost_per_minute));
+    let caller_id_options = caller_id_options(
+        pool,
+        org_id,
+        provider.metadata().default_caller_id.as_deref(),
+    )
+    .await
+    .map_err(db_err)?;
+
     Ok(Json(json!({
+        // The per-minute price split into lines that SUM to `price_per_minute`: translation,
+        // the carrier's destination rate, the stale-deck safety margin, and the remainder
+        // (media, recording, storage, rounding). Shown by the dialer so the number the
+        // customer is quoted is explainable rather than just asserted.
+        "breakdown": bd.as_ref().map(|b| json!({
+            "translation": b.translation,
+            "destination": b.destination,
+            "stale_margin": b.stale_margin,
+            "other": b.other,
+            "total": b.total,
+            "markup_percent": b.markup_percent,
+        })),
+        // Numbers the caller may present, the org's default first. `source` tells the UI
+        // whether it is the org's own or the deployment's shared line.
+        "caller_id_options": caller_id_options,
         // The masked form, never the full number: this payload reaches a browser console
         // and, from there, any log the customer's own tooling keeps.
         "destination": dest.masked(),
@@ -580,18 +608,34 @@ pub async fn diagnostics(
                 minutes,
             );
             let quote_json = match quoted {
-                Ok(qt) => json!({
-                    "ok": true,
-                    "price_per_minute": qt.price_per_minute,
-                    "provider_cost_per_minute": qt.cost.total(),
-                    "reserve_credits": qt.reserve_credits,
-                    "estimated_minutes": qt.estimated_minutes,
-                }),
+                Ok(qt) => {
+                    let bd = world
+                        .rate
+                        .as_ref()
+                        .map(|r| pricing::breakdown(&qt, r.raw_cost_per_minute));
+                    json!({
+                        "ok": true,
+                        "price_per_minute": qt.price_per_minute,
+                        "provider_cost_per_minute": qt.cost.total(),
+                        "reserve_credits": qt.reserve_credits,
+                        "estimated_minutes": qt.estimated_minutes,
+                        "markup_amount": bd.as_ref().map(|b| b.markup_amount),
+                        "markup_percent": bd.as_ref().map(|b| b.markup_percent),
+                        "breakdown": bd.as_ref().map(|b| json!({
+                            "translation": b.translation,
+                            "destination": b.destination,
+                            "stale_margin": b.stale_margin,
+                            "other": b.other,
+                            "total": b.total,
+                        })),
+                    })
+                }
                 Err(e) => json!({"ok": false, "refusal": format!("{e:?}")}),
             };
             (
                 json!({
                     "id": engine.metadata().id,
+                    "display_name": engine.metadata().display_name,
                     "ignored_default": chosen.ignored_default,
                 }),
                 quote_json,
@@ -607,7 +651,10 @@ pub async fn diagnostics(
     )
     .await
     {
-        Ok(n) => json!({"resolved": n.masked(), "ok": true}),
+        // Admin-only route (`require_role(ADMIN)` above), so the exact number is shown: it
+        // is the org's own line or the deployment's, never a third party's. The masked
+        // form stays alongside for anything that copies this into a log.
+        Ok(n) => json!({"resolved": n.as_str(), "masked": n.masked(), "ok": true}),
         Err(_) => json!({"resolved": null, "ok": false}),
     };
 
@@ -654,6 +701,8 @@ pub async fn diagnostics(
     let rate = world.rate.as_ref();
     Ok(Json(json!({
         "destination": dest.masked(),
+        // The number as the carrier would be asked to dial it (admin-only route).
+        "normalized_destination": dest.as_str(),
         "country": dest.region(),
         "number_type": number_type,
         "provider": {
@@ -677,6 +726,16 @@ pub async fn diagnostics(
             "age_secs": world.rate_detail.age_secs,
             "origination": rate.map(|r| r.origination.clone()),
             "cost_per_minute": rate.map(|r| r.cost_per_minute),
+            // What the carrier's deck says, before the stale margin.
+            "raw_cost_per_minute": rate.map(|r| r.raw_cost_per_minute),
+            "stale_margin_percent": rate
+                .filter(|r| r.stale)
+                .map(|_| cfg.rate_stale_margin * 100.0),
+            "fetched_at": rate.map(|r| r.fetched_at),
+            // When a fresh row turns stale, and when a stale one stops pricing at all.
+            "fresh_until": rate.map(|r| r.fetched_at + chrono::Duration::seconds(cfg.rate_max_age_secs)),
+            "expires_at": rate.map(|r| r.fetched_at + chrono::Duration::seconds(cfg.rate_stale_max_age_secs)),
+            "description": rate.map(|r| r.description.clone()),
             "stale": rate.map(|r| r.stale),
             "origin_known": origin.is_some(),
         },
@@ -924,6 +983,36 @@ async fn origin_digits(
         })
         .map(|n| n.chars().filter(char::is_ascii_digit).collect::<String>())
         .filter(|d| !d.is_empty()))
+}
+
+/// The numbers an operator may choose to present, org default first. The deployment's own
+/// line is offered only as the fallback when the org owns none, which mirrors
+/// [`resolve_caller_id`] so what is listed is exactly what a dial would accept.
+async fn caller_id_options(
+    pool: &crate::db::Pool,
+    org_id: Uuid,
+    provider_default: Option<&str>,
+) -> Result<Vec<serde_json::Value>, sqlx::Error> {
+    let owned: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT e164, is_default FROM voip_numbers
+         WHERE org_id = $1 AND outbound_enabled AND status <> 'released'
+           AND verification_status = 'verified'
+         ORDER BY is_default DESC, created_at",
+    )
+    .bind(org_id)
+    .fetch_all(pool)
+    .await?;
+    if !owned.is_empty() {
+        return Ok(owned
+            .into_iter()
+            .map(|(e164, is_default)| json!({"e164": e164, "default": is_default, "source": "organization"}))
+            .collect());
+    }
+    Ok(provider_default
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|n| vec![json!({"e164": n, "default": true, "source": "deployment"})])
+        .unwrap_or_default())
 }
 
 /// Resolve the presented caller id from numbers the org actually owns.

@@ -352,6 +352,7 @@ pub async fn lookup_rate_detailed(
             |(prefix, origination, cost_per_minute, description, fetched_at)| Rate {
                 prefix,
                 cost_per_minute,
+                raw_cost_per_minute: cost_per_minute,
                 description,
                 fetched_at,
                 origination,
@@ -1274,6 +1275,7 @@ mod tests {
         Rate {
             prefix: "86".into(),
             cost_per_minute: cost.parse().unwrap(),
+            raw_cost_per_minute: cost.parse().unwrap(),
             description: "China".into(),
             fetched_at: Utc::now(),
             origination: String::new(),

@@ -2060,6 +2060,100 @@ async fn the_quote_shows_the_caller_id_the_recipient_will_see() {
     );
 }
 
+/// Parse a JSON number-or-string into a Decimal for exact comparison.
+fn dec(v: &Value) -> rust_decimal::Decimal {
+    v.as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| v.to_string())
+        .parse()
+        .unwrap_or_else(|_| panic!("not a decimal: {v}"))
+}
+
+#[tokio::test]
+async fn the_quote_breakdown_adds_up_to_the_per_minute_price() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing(&srv, org, &jwt, 5).await;
+    let q: Value = client()
+        .post(format!(
+            "{}/api/business/organizations/{org}/voip/quote",
+            base(&srv)
+        ))
+        .bearer_auth(&jwt)
+        .json(&dial_body("quote-key-0002"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let b = &q["breakdown"];
+    assert!(b.is_object(), "the quote carries a breakdown: {q}");
+    let sum = dec(&b["translation"])
+        + dec(&b["destination"])
+        + dec(&b["stale_margin"])
+        + dec(&b["other"]);
+    assert_eq!(
+        sum,
+        dec(&q["price_per_minute"]),
+        "lines must sum to the price: {b}"
+    );
+    assert_eq!(dec(&b["total"]), dec(&q["price_per_minute"]));
+    assert!(dec(&b["translation"]) > rust_decimal::Decimal::ZERO);
+    assert!(dec(&b["destination"]) > rust_decimal::Decimal::ZERO);
+    assert!(q["caller_id_options"].is_array(), "{q}");
+}
+
+#[tokio::test]
+async fn diagnostics_show_the_raw_rate_the_markup_and_the_exact_caller_id() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing(&srv, org, &jwt, 5).await;
+    let url = format!(
+        "{}/diagnostics",
+        dial_url(&srv, org).trim_end_matches("/calls")
+    );
+    let d: Value = client()
+        .get(&url)
+        .query(&[("to", "+393201234567"), ("engine_id", "standard")])
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(d["normalized_destination"], "+393201234567", "{d}");
+    assert!(
+        d["engine"]["display_name"].is_string(),
+        "a human tier name: {d}"
+    );
+    assert!(
+        d["rate"]["raw_cost_per_minute"].is_string()
+            || d["rate"]["raw_cost_per_minute"].is_number(),
+        "{d}"
+    );
+    assert!(d["rate"]["fetched_at"].is_string(), "{d}");
+    assert!(d["rate"]["fresh_until"].is_string(), "{d}");
+    assert!(
+        d["quote"]["markup_percent"].is_string() || d["quote"]["markup_percent"].is_number(),
+        "{d}"
+    );
+    let resolved = d["caller_id"]["resolved"].as_str().unwrap_or("");
+    assert!(
+        !resolved.contains('•'),
+        "an admin sees the exact number, got {resolved}"
+    );
+    let b = &d["quote"]["breakdown"];
+    let sum = dec(&b["translation"])
+        + dec(&b["destination"])
+        + dec(&b["stale_margin"])
+        + dec(&b["other"]);
+    assert_eq!(sum, dec(&d["quote"]["price_per_minute"]));
+}
+
 #[tokio::test]
 async fn a_different_attempt_key_is_a_different_call() {
     let srv = srv!();

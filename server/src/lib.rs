@@ -599,6 +599,7 @@ pub const CORS_ALLOWED_METHODS: [axum::http::Method; 6] = [
 
 /// Build the Axum router (routes + middleware) for the given state.
 pub fn app(state: AppState) -> Router {
+    started_at();
     // CORS (spec 0028): when ALLOWED_ORIGINS is set, restrict to that allowlist;
     // otherwise stay permissive for local dev. Previously `permissive()` was used
     // on every route and the parsed `allowed_origins` was dead code, so any site
@@ -942,6 +943,14 @@ async fn robots_handler() -> impl IntoResponse {
     )
 }
 
+/// When this process started, which on Railway is when this deploy went live. Initialised
+/// when the router is built, so it is boot time and not the time of the first `/version`.
+static STARTED_AT: std::sync::OnceLock<chrono::DateTime<chrono::Utc>> = std::sync::OnceLock::new();
+
+fn started_at() -> chrono::DateTime<chrono::Utc> {
+    *STARTED_AT.get_or_init(chrono::Utc::now)
+}
+
 async fn version_handler() -> Json<serde_json::Value> {
     let commit = option_env!("GIT_SHA")
         .map(str::to_string)
@@ -952,6 +961,9 @@ async fn version_handler() -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
         "commit": commit,
+        // Process start: when this deploy began serving. The build time itself is not baked
+        // in (the image is built by CI and the binary carries no clock).
+        "started_at": started_at(),
     }))
 }
 
@@ -3046,6 +3058,7 @@ mod tests {
     async fn version_handler_reports_the_crate_version() {
         let axum::Json(body) = version_handler().await;
         assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+        assert!(body["started_at"].is_string(), "{body}");
         // `commit` is always a string (a SHA, or "unknown" off Railway/CI).
         assert!(body["commit"].is_string());
     }

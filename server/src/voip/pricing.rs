@@ -304,6 +304,65 @@ pub fn quote(
     })
 }
 
+/// The customer-facing split of a quote's per-minute price.
+///
+/// Every line is the customer price attributable to one cost component (its cost × the
+/// same multiplier the whole price carries), so the lines **sum exactly to
+/// `price_per_minute`**: the residual line absorbs rounding and the cost lines the dialer
+/// does not itemise (media streaming, recording, storage, ancillary).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuoteBreakdown {
+    pub translation: Usd,
+    /// The carrier's deck rate for the destination, before any stale margin.
+    pub destination: Usd,
+    /// The extra charged because the deck row is older than the fresh window; zero if fresh.
+    pub stale_margin: Usd,
+    /// Media streaming, recording, storage and anything else real, plus rounding.
+    pub other: Usd,
+    pub total: Usd,
+    /// What the whole call costs us per minute, before markup.
+    pub provider_cost: Usd,
+    /// `total - provider_cost`.
+    pub markup_amount: Usd,
+    /// `markup_amount / provider_cost`, in percent, two places. Zero when the cost is zero.
+    pub markup_percent: Decimal,
+}
+
+/// Split `quote` into customer-facing lines. `raw_telephony` is the carrier rate before
+/// the stale margin (`Rate::raw_cost_per_minute`).
+pub fn breakdown(quote: &Quote, raw_telephony: Usd) -> QuoteBreakdown {
+    let total = quote.price_per_minute;
+    let provider_cost = quote.cost.total();
+    let share = |c: Usd| -> Usd {
+        if provider_cost <= Decimal::ZERO {
+            Decimal::ZERO
+        } else {
+            (c * total / provider_cost).round_dp(MONEY_DP)
+        }
+    };
+    let raw = raw_telephony.min(quote.cost.telephony).max(Decimal::ZERO);
+    let translation = share(quote.cost.translation);
+    let destination = share(raw);
+    let stale_margin = share(quote.cost.telephony - raw);
+    let other = total - translation - destination - stale_margin;
+    let markup_amount = total - provider_cost;
+    let markup_percent = if provider_cost > Decimal::ZERO {
+        (markup_amount / provider_cost * Decimal::from(100)).round_dp(2)
+    } else {
+        Decimal::ZERO
+    };
+    QuoteBreakdown {
+        translation,
+        destination,
+        stale_margin,
+        other,
+        total,
+        provider_cost,
+        markup_amount,
+        markup_percent,
+    }
+}
+
 /// USD → whole credits, rounded **up**. Used for holds and for the settlement tail; see
 /// the module docs for why VoIP rounds up where the meeting meter rounds down.
 pub fn credits_ceil(usd: Usd) -> i32 {
@@ -345,6 +404,9 @@ pub struct Rate {
     pub prefix: String,
     /// What the provider charges us per minute for this destination.
     pub cost_per_minute: Usd,
+    /// What the carrier's deck says, BEFORE any stale safety margin. Equal to
+    /// `cost_per_minute` for a fresh row; kept so a quote can show the margin as its own line.
+    pub raw_cost_per_minute: Usd,
     /// Human label, for the dialer and for support ("China Mobile").
     pub description: String,
     /// When this row was synced. Freshness is a correctness property, not metadata.
@@ -489,6 +551,45 @@ pub fn usd_from_config(v: f64) -> Usd {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn breakdown_lines_sum_exactly_to_the_price() {
+        let policy = MarginPolicy::new(d("0.30"), d("0.05")).unwrap();
+        let cost = ProviderCost {
+            telephony: d("0.0170"), // 0.0136 raw + 25% stale margin
+            translation: d("0.0090"),
+            media_streaming: d("0.0007"),
+            ..Default::default()
+        };
+        let q = quote(&policy, cost, 5).unwrap();
+        let b = breakdown(&q, d("0.0136"));
+        assert_eq!(
+            b.translation + b.destination + b.stale_margin + b.other,
+            q.price_per_minute
+        );
+        assert_eq!(b.total, q.price_per_minute);
+        assert!(b.stale_margin > Decimal::ZERO);
+        assert!(b.other >= Decimal::ZERO);
+        assert_eq!(b.markup_amount, b.total - b.provider_cost);
+        assert!(b.markup_percent > Decimal::ZERO);
+    }
+
+    #[test]
+    fn breakdown_of_a_fresh_rate_has_no_stale_line() {
+        let policy = MarginPolicy::new(d("0.30"), d("0.05")).unwrap();
+        let cost = ProviderCost {
+            telephony: d("0.0136"),
+            translation: d("0.0090"),
+            ..Default::default()
+        };
+        let q = quote(&policy, cost, 5).unwrap();
+        let b = breakdown(&q, d("0.0136"));
+        assert_eq!(b.stale_margin, Decimal::ZERO);
+        assert_eq!(
+            b.translation + b.destination + b.stale_margin + b.other,
+            b.total
+        );
+    }
     use super::*;
     use proptest::prelude::*;
 
@@ -796,6 +897,7 @@ mod tests {
         Rate {
             prefix: prefix.into(),
             cost_per_minute: d(cost),
+            raw_cost_per_minute: d(cost),
             description: prefix.into(),
             fetched_at: Utc::now() - Duration::hours(age_hours),
             origination: String::new(),
