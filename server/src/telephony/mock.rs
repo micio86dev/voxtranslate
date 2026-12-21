@@ -146,6 +146,11 @@ impl MockTelephonyProvider {
         self.lock().purchase_attempts
     }
 
+    /// How many numbers the carrier currently holds as sold to us (a release removes one).
+    pub fn numbers_held(&self) -> usize {
+        self.lock().sold.len()
+    }
+
     pub fn fail_next_purchase(&self, error: ProviderError) {
         self.lock().purchase_error = Some(error);
     }

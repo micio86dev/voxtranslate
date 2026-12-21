@@ -107,6 +107,10 @@ pub fn routes() -> Router<AppState> {
                 .delete(number_mgmt::clear_hours),
         )
         .route(
+            "/api/business/organizations/{org_id}/voip/numbers/{number_id}/renewal",
+            post(number_mgmt::set_renewal),
+        )
+        .route(
             "/api/business/organizations/{org_id}/voip/numbers/{number_id}/verify",
             post(number_mgmt::verify),
         )
@@ -1340,6 +1344,8 @@ struct NumberRow {
     /// never today's. Our own cost and the markup stay on the server.
     customer_monthly_usd: Option<Decimal>,
     next_renewal_at: Option<DateTime<Utc>>,
+    /// The customer chose not to renew: the line ends at `next_renewal_at`.
+    cancel_at_period_end: bool,
 }
 
 /// `GET …/voip/numbers` — the organisation's own telephone numbers (spec 0112 R3).
@@ -1377,7 +1383,7 @@ pub async fn numbers(
     let rows: Vec<NumberRow> = sqlx::query_as(
         "SELECT id, e164, country, label, is_default, inbound_enabled, outbound_enabled,
                 verification_status, status, status_reason, regulatory_requirement,
-                customer_monthly_usd, next_renewal_at
+                customer_monthly_usd, next_renewal_at, cancel_at_period_end
          FROM voip_numbers
          WHERE org_id = $1 AND ($2 OR status <> 'released')
          ORDER BY is_default DESC, created_at",

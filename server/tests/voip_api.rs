@@ -4806,6 +4806,153 @@ async fn a_verification_starts_pending_and_no_number_is_presentable_until_it_pas
     assert_eq!(status, "pending");
 }
 
+async fn buy_first_offer(srv: &Server, org: Uuid, jwt: &str) -> (String, Uuid) {
+    let e164 = first_offer(srv, org, jwt).await["e164"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let res = client()
+        .post(format!(
+            "{}/api/business/organizations/{org}/voip/numbers",
+            base(srv)
+        ))
+        .bearer_auth(jwt)
+        .json(&json!({
+            "e164": e164,
+            "country": "IT",
+            "area_code": "02",
+            "purchase_key": format!("key-{}", Uuid::new_v4()),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(res.status().is_success(), "{:?}", res.status());
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM voip_numbers WHERE e164 = $1")
+        .bind(&e164)
+        .fetch_one(&srv.pool)
+        .await
+        .unwrap();
+    (e164, id)
+}
+
+#[tokio::test]
+async fn buying_a_number_charges_the_setup_fee_and_the_first_month() {
+    // The carrier bills us the monthly fee the day we buy; the customer's first renewal is
+    // thirty days away. Charging only setup gave every new number a free month.
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    sqlx::query("UPDATE organizations SET credits_balance = 100000 WHERE id = $1")
+        .bind(org)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    let (_e164, id) = buy_first_offer(&srv, org, &jwt).await;
+
+    let (monthly, setup): (Option<rust_decimal::Decimal>, Option<rust_decimal::Decimal>) =
+        sqlx::query_as(
+            "SELECT customer_monthly_usd, customer_setup_usd FROM voip_numbers WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&srv.pool)
+        .await
+        .unwrap();
+    let credits = |d: Option<rust_decimal::Decimal>| -> i64 {
+        d.map(|v| i64::from(voxtranslate_server::voip::pricing::credits_ceil(v)))
+            .unwrap_or(0)
+    };
+    let charged: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(-sum(amount), 0)::bigint FROM organization_credits_transactions
+          WHERE org_id = $1 AND type = 'voip_number_purchase'",
+    )
+    .bind(org)
+    .fetch_one(&srv.pool)
+    .await
+    .unwrap();
+    assert!(
+        charged == credits(setup) + credits(monthly) && credits(monthly) > 0,
+        "the first month was not charged: charged {charged} for monthly {monthly:?} setup {setup:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_number_set_to_stop_renewing_is_released_when_its_paid_period_ends_without_a_charge() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    sqlx::query("UPDATE organizations SET credits_balance = 100000 WHERE id = $1")
+        .bind(org)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    let (_e164, id) = buy_first_offer(&srv, org, &jwt).await;
+    let provider = srv.provider.clone().unwrap();
+    let held_before = provider.numbers_held();
+
+    let res = client()
+        .post(format!(
+            "{}/api/business/organizations/{org}/voip/numbers/{id}/renewal",
+            base(&srv)
+        ))
+        .bearer_auth(&jwt)
+        .json(&json!({ "cancel": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Nothing is released while the paid month is still running.
+    voxtranslate_server::voip::numbers::renew_due(&srv.pool, Some(provider.as_ref()), 7, 50)
+        .await
+        .unwrap();
+    let st: String = sqlx::query_scalar("SELECT status FROM voip_numbers WHERE id = $1")
+        .bind(id)
+        .fetch_one(&srv.pool)
+        .await
+        .unwrap();
+    assert_eq!(st, "active");
+
+    // The period ends: released, and no renewal charge.
+    let balance_before: i32 =
+        sqlx::query_scalar("SELECT credits_balance FROM organizations WHERE id = $1")
+            .bind(org)
+            .fetch_one(&srv.pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "UPDATE voip_numbers SET next_renewal_at = now() - interval '1 hour' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+    voxtranslate_server::voip::numbers::renew_due(&srv.pool, Some(provider.as_ref()), 7, 50)
+        .await
+        .unwrap();
+    let (st, reason): (String, Option<String>) =
+        sqlx::query_as("SELECT status, status_reason FROM voip_numbers WHERE id = $1")
+            .bind(id)
+            .fetch_one(&srv.pool)
+            .await
+            .unwrap();
+    assert_eq!(st, "released");
+    assert_eq!(reason.as_deref(), Some("cancelled_by_customer"));
+    assert!(
+        provider.numbers_held() < held_before,
+        "the carrier still holds it"
+    );
+    let balance_after: i32 =
+        sqlx::query_scalar("SELECT credits_balance FROM organizations WHERE id = $1")
+            .bind(org)
+            .fetch_one(&srv.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        balance_before, balance_after,
+        "a cancelled line was charged"
+    );
+}
+
 #[tokio::test]
 async fn a_renewal_the_wallet_cannot_cover_suspends_the_number_it_does_not_release_it() {
     // The only irreversible act in a number's life is release, and the sweep may not
@@ -4849,9 +4996,10 @@ async fn a_renewal_the_wallet_cannot_cover_suspends_the_number_it_does_not_relea
         .await
         .unwrap();
 
-    let (renewed, suspended) = voxtranslate_server::voip::numbers::renew_due(&srv.pool, 7, 50)
-        .await
-        .unwrap();
+    let (renewed, suspended) =
+        voxtranslate_server::voip::numbers::renew_due(&srv.pool, None, 7, 50)
+            .await
+            .unwrap();
     assert_eq!(renewed, 0);
     assert!(suspended >= 1, "nothing was suspended");
 
@@ -4881,7 +5029,7 @@ async fn a_renewal_the_wallet_cannot_cover_suspends_the_number_it_does_not_relea
     .await
     .unwrap();
 
-    let (renewed, _) = voxtranslate_server::voip::numbers::renew_due(&srv.pool, 7, 50)
+    let (renewed, _) = voxtranslate_server::voip::numbers::renew_due(&srv.pool, None, 7, 50)
         .await
         .unwrap();
     assert_eq!(renewed, 1);

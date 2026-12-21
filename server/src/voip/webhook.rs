@@ -484,7 +484,14 @@ pub async fn run_sweep(state: crate::AppState, interval: std::time::Duration, ba
         // `telephony` guard: a renewal is a charge against our own ledger and must keep
         // happening even if the provider is momentarily unbuildable.
         if let Some(cfg) = state.config.voip.as_ref() {
-            match crate::voip::numbers::renew_due(pool, cfg.number_grace_days, batch).await {
+            match crate::voip::numbers::renew_due(
+                pool,
+                state.telephony.as_deref(),
+                cfg.number_grace_days,
+                batch,
+            )
+            .await
+            {
                 Ok((0, 0)) => {}
                 Ok((renewed, suspended)) => {
                     tracing::info!(renewed, suspended, "voip number renewals processed")

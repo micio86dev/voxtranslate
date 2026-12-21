@@ -229,7 +229,10 @@ pub async fn buy(
     // otherwise buy-and-release in a loop and cost us a setup fee every time. The charge
     // below stays authoritative (a race between this read and it still ends in a release);
     // this read only keeps the common case away from the carrier.
-    let setup_charge = credits_ceil(customer_setup);
+    // The first month is paid up front, with the setup fee: the carrier bills us the monthly
+    // fee the day we buy, so a customer who bought and then waited thirty days for the first
+    // renewal had a month of the line for nothing. Renewals then charge at +30 days as before.
+    let setup_charge = credits_ceil(customer_setup).saturating_add(credits_ceil(customer_monthly));
     if setup_charge > 0 {
         let balance: i32 =
             sqlx::query_scalar("SELECT credits_balance FROM organizations WHERE id = $1")
@@ -254,8 +257,8 @@ pub async fn buy(
         .map_err(provider_err)?;
 
     let mut tx = pool.begin().await.map_err(db_err)?;
-    // The setup fee, charged once. The monthly one starts at the first renewal, so a
-    // customer is never billed twice for the month they bought in.
+    // Setup fee plus the first month, charged once. The next monthly charge is the renewal
+    // thirty days out, so no month is billed twice.
     let charge = setup_charge;
     if charge > 0 {
         match deduct_org_credits_tx(
@@ -304,7 +307,7 @@ pub async fn buy(
     // would never fail it, and an already-approved reusable group would never auto-attach.
     let regulatory_next_check_at = initial_regulatory_check_at(status, bought.order.as_ref());
 
-    let id: Uuid = sqlx::query_scalar(
+    let inserted = sqlx::query_scalar::<_, Uuid>(
         "INSERT INTO voip_numbers
             (org_id, provider, provider_number_id, e164, country, outbound_enabled,
              verification_status, status, status_reason, regulatory_requirement,
@@ -338,9 +341,33 @@ pub async fn buy(
     .bind(offer.kind.as_str())
     .bind(regulatory_next_check_at)
     .fetch_one(&mut *tx)
-    .await
-    .map_err(db_err)?;
-    tx.commit().await.map_err(db_err)?;
+    .await;
+    let committed = match inserted {
+        Ok(id) => tx.commit().await.map(|()| id),
+        Err(e) => Err(e),
+    };
+    let id = match committed {
+        Ok(id) => id,
+        Err(e) => {
+            // The carrier has sold us the number and we could not record it. The charge went
+            // down with the transaction, so the customer pays nothing — and neither may we
+            // be left holding a line nobody owns. Give it back at once. If THAT fails too the
+            // number is orphaned at the carrier, which only a human can reconcile, so it is
+            // logged at error level with the carrier's own id.
+            tracing::error!(error = %e, "number bought but not recorded; releasing it");
+            if let Err(re) = provider(&state)?
+                .release_number(&bought.provider_number_id)
+                .await
+            {
+                tracing::error!(
+                    error = %re,
+                    provider_number_id = %bought.provider_number_id.0,
+                    "ORPHANED NUMBER: bought at the carrier, not recorded, and the release failed"
+                );
+            }
+            return Err(db_err(e));
+        }
+    };
 
     Ok((
         StatusCode::CREATED,
@@ -513,6 +540,20 @@ pub async fn release(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+/// Release a number at the carrier. `true` when it is gone (or there is no provider to
+/// ask), `false` when the carrier refused and the attempt must be repeated.
+async fn provider_release(
+    provider: Option<&dyn crate::telephony::TelephonyProvider>,
+    provider_number_id: &str,
+) -> bool {
+    let Some(p) = provider else {
+        return false;
+    };
+    p.release_number(&ProviderNumberId(provider_number_id.to_string()))
+        .await
+        .is_ok()
+}
+
 /// Charge the numbers whose month is up (spec 0115 R6).
 ///
 /// The only irreversible act in a number's life is release, and this sweep may not perform
@@ -522,14 +563,21 @@ pub async fn release(
 /// an apology; the grace period costs us the carrier's monthly fee, which is a bounded,
 /// deliberate loss.
 ///
+/// A number whose owner chose to stop renewing is released at the carrier when its paid
+/// period ends (`cancel_at_period_end`), without a charge.
+///
 /// Returns how many numbers were renewed, for the caller to log.
 pub async fn renew_due(
     pool: &crate::db::Pool,
+    provider: Option<&dyn crate::telephony::TelephonyProvider>,
     grace_days: i64,
     batch: i64,
 ) -> Result<(u64, u64), sqlx::Error> {
-    let due: Vec<(Uuid, Uuid, String, Option<Decimal>)> = sqlx::query_as(
-        "SELECT id, org_id, e164, customer_monthly_usd
+    /// `(id, org, e164, monthly price, cancel at period end, carrier number id)`.
+    type DueRow = (Uuid, Uuid, String, Option<Decimal>, bool, Option<String>);
+    let due: Vec<DueRow> = sqlx::query_as(
+        "SELECT id, org_id, e164, customer_monthly_usd, cancel_at_period_end,
+                provider_number_id
            FROM voip_numbers
           WHERE status IN ('active', 'suspended')
             AND next_renewal_at IS NOT NULL
@@ -544,7 +592,34 @@ pub async fn renew_due(
     let mut renewed = 0u64;
     let mut suspended = 0u64;
 
-    for (id, org_id, e164, monthly) in due {
+    for (id, org_id, e164, monthly, cancel_at_period_end, provider_number_id) in due {
+        // The customer asked not to renew and the period they paid for is over: give the
+        // number back instead of charging for another month. Only ever on their own explicit
+        // request, never as a consequence of an unpaid renewal (that suspends, see below).
+        if cancel_at_period_end {
+            let released = match provider_number_id {
+                Some(pid) => provider_release(provider, &pid).await,
+                None => true,
+            };
+            if released {
+                sqlx::query(
+                    "UPDATE voip_numbers
+                        SET status = 'released', outbound_enabled = FALSE,
+                            inbound_enabled = FALSE, is_default = FALSE,
+                            next_renewal_at = NULL, status_reason = 'cancelled_by_customer',
+                            updated_at = now()
+                      WHERE id = $1",
+                )
+                .bind(id)
+                .execute(pool)
+                .await?;
+                tracing::info!(number = %id, org = %org_id, "number released at the end of its paid period");
+            } else {
+                // Left due: the next sweep retries. Never charged in the meantime.
+                tracing::error!(number = %id, org = %org_id, "could not release a cancelled number at the carrier; will retry");
+            }
+            continue;
+        }
         // The price recorded on the row, not today's. An eighteen-month-old number renews
         // at what the customer agreed to, which is the whole point of the snapshot.
         let charge = monthly.map(credits_ceil).unwrap_or(0);
@@ -611,6 +686,58 @@ pub async fn renew_due(
     }
 
     Ok((renewed, suspended))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RenewalBody {
+    /// `true` = do not renew; the number is released when the paid period ends.
+    /// `false` = keep it (undo).
+    cancel: bool,
+}
+
+/// `POST …/voip/numbers/{id}/renewal` (admin) — stop (or resume) renewing a number.
+///
+/// Nothing is released now: the customer has paid for the month, so the line stays theirs
+/// until `next_renewal_at`. Reversible until then, which is why it is a flag and not a
+/// release.
+pub async fn set_renewal(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((org_id, number_id)): Path<(Uuid, Uuid)>,
+    Json(body): Json<RenewalBody>,
+) -> Result<Response, Response> {
+    let pool = require_pool(&state)?;
+    require_role(pool, org_id, user.user_id, ADMIN).await?;
+
+    let updated: Option<Option<chrono::DateTime<Utc>>> = sqlx::query_scalar(
+        "UPDATE voip_numbers SET cancel_at_period_end = $3, updated_at = now()
+          WHERE id = $1 AND org_id = $2 AND status IN ('active', 'suspended')
+          RETURNING next_renewal_at",
+    )
+    .bind(number_id)
+    .bind(org_id)
+    .bind(body.cancel)
+    .fetch_optional(pool)
+    .await
+    .map_err(db_err)?;
+    let Some(ends_at) = updated else {
+        return Err(not_found("number not found"));
+    };
+
+    log_audit_event(
+        pool,
+        org_id,
+        user.user_id,
+        if body.cancel {
+            "voip.number.renewal_cancelled"
+        } else {
+            "voip.number.renewal_resumed"
+        },
+        "voip_number",
+        number_id,
+        json!({}),
+    );
+    Ok(Json(json!({ "cancel_at_period_end": body.cancel, "ends_at": ends_at })).into_response())
 }
 
 #[derive(Debug, Deserialize)]
