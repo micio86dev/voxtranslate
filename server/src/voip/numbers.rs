@@ -369,6 +369,16 @@ pub async fn buy(
         }
     };
 
+    log_audit_event(
+        pool,
+        org_id,
+        user.user_id,
+        "voip.number.purchased",
+        "voip_number",
+        id,
+        json!({ "e164": dest.masked(), "charged_credits": charge }),
+    );
+
     Ok((
         StatusCode::CREATED,
         Json(json!({
@@ -524,6 +534,7 @@ pub async fn release(
     .await
     .map_err(db_err)?;
 
+    let parsed_for_audit = E164::parse(&e164).ok();
     // A number that was purchased and released within the same minute is exactly the
     // pattern worth being able to trace later — this write is the only record of who
     // pulled the trigger (the release() itself never touches `status_reason`).
@@ -534,7 +545,9 @@ pub async fn release(
         "voip.number.released",
         "voip_number",
         number_id,
-        json!({ "e164": e164 }),
+        // Masked: the trail records WHICH line, not a full number a reader of the log could
+        // dial. (The number itself stays on the row, which is access-controlled.)
+        json!({ "e164": parsed_for_audit.map(|n| n.masked()).unwrap_or_default() }),
     );
 
     Ok(StatusCode::NO_CONTENT.into_response())
