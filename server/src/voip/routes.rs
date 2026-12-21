@@ -1543,11 +1543,24 @@ pub async fn put_settings(
     // The org's default tier is what a call uses when the dialer names none. Storing one a
     // phone call cannot run (voice cloning is meetings-only) would only be set aside later;
     // refuse it where the admin can see why.
+    //
+    // Only a CHANGE is checked. An org may already hold a default stored before this rule
+    // existed; resending it unchanged on an unrelated save must not lock the admin out of
+    // every setting. Dialing sets such a default aside (see `for_phone`) rather than using it.
     if let Some(id) = body.default_engine_id.as_deref().filter(|i| !i.is_empty()) {
-        state
-            .engines
-            .for_phone(Some(id), None)
-            .map_err(|e| refuse(StatusCode::BAD_REQUEST, e.code()))?;
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT default_engine_id FROM voip_org_settings WHERE org_id = $1")
+                .bind(org_id)
+                .fetch_optional(pool)
+                .await
+                .map_err(db_err)?
+                .flatten();
+        if stored.as_deref() != Some(id) {
+            state
+                .engines
+                .for_phone(Some(id), None)
+                .map_err(|e| refuse(StatusCode::BAD_REQUEST, e.code()))?;
+        }
     }
 
     let countries_ok = |list: &[String]| {
