@@ -300,7 +300,9 @@ pub async fn sweep_unanswered(
                          THEN (SELECT h.closed_action FROM voip_business_hours h
                                 WHERE h.number_id = c.inbound_number_id)
                     END,
-                    no_answer_action
+                    no_answer_action,
+                    -- No routing row at all: the documented default (`resolve_ring`).
+                    'voicemail'
                 ) AS no_answer_action,
                 missed, c.target_language,
                 COALESCE(s.recording_enabled, FALSE) AS org_allows_recording
@@ -365,15 +367,22 @@ pub async fn sweep_unanswered(
         // Marked missed BEFORE the carrier is touched. A hangup that fails must not leave a
         // call ringing in our records for ever — the record of the miss is what the
         // organisation needs, and it is cheap to write.
-        sqlx::query(
+        //
+        // And only while NOBODY has answered: a person may claim the call between the
+        // sweep's SELECT and this write, and closing a call somebody just picked up would
+        // hang up on a live conversation.
+        let marked = sqlx::query(
             "UPDATE voip_calls
                 SET missed = TRUE, failure_reason = COALESCE(failure_reason, 'no_answer'),
                     ring_deadline_at = NULL
-              WHERE id = $1",
+              WHERE id = $1 AND answered_by IS NULL",
         )
         .bind(call_id)
         .execute(pool)
         .await?;
+        if marked.rows_affected() == 0 {
+            continue;
+        }
 
         // Routing asks; POLICY decides. `service::capture_intent` calls itself
         // "intersection, never union" and every outbound recording obeys it, so a
@@ -516,6 +525,26 @@ pub async fn admit(
         _ => return Err(Refusal::Disabled),
     };
 
+    // A carrier retries a webhook it believes we did not acknowledge, and every retry is a
+    // new event id, so the provider-event dedupe does not catch it. The leg is the stable
+    // identity of the incoming call: a second `incoming` for a leg we already admitted is
+    // the same call, and must neither create a second row nor ring the team again.
+    let existing: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM voip_calls WHERE direction = 'inbound' AND $1 = ANY(provider_leg_ids)
+         LIMIT 1",
+    )
+    .bind(leg.as_str())
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| {
+        tracing::error!("inbound duplicate check failed: {e}");
+        Refusal::UnknownNumber
+    })?;
+    if let Some(id) = existing {
+        tracing::info!(call = %id, "duplicate incoming event for an admitted call ignored");
+        return Ok(id);
+    }
+
     let (Ok(from), Ok(to)) = (E164::parse(from_raw), E164::parse(to_raw)) else {
         // A carrier that sends us an unparseable number is not something a customer can
         // fix, and guessing which of the two was malformed would not help them either.
@@ -549,8 +578,12 @@ pub async fn admit(
     .bind(number.number_id)
     .fetch_optional(pool)
     .await
-    .ok()
-    .flatten();
+    .unwrap_or_else(|e| {
+        // Unreadable hours read as "always open" — the failure direction that keeps the
+        // phone ringing — but it is a fault somebody must hear about, not a silent choice.
+        tracing::error!(org = %number.org_id, "business hours lookup failed, treating as open: {e}");
+        None
+    });
 
     let open = match &hours {
         Some((tz, opens, closes, _)) => {
@@ -703,6 +736,9 @@ pub async fn admit(
         .bind(call_id)
         .execute(pool)
         .await
+        .map_err(
+            |e| tracing::error!(call = %call_id, "could not schedule the closed-hours action: {e}"),
+        )
         .ok();
         tracing::info!(call = %call_id, action = %closed_action, "inbound call outside business hours");
     }

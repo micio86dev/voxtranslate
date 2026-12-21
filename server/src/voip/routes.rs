@@ -1418,6 +1418,10 @@ pub async fn answer_inbound(
           FROM call_sessions s
           WHERE c.id = $1 AND c.org_id = $2 AND c.session_id = s.id
             AND c.direction = 'inbound' AND c.answered_by IS NULL
+            -- Once the ring window has been given up on (`missed`) the call belongs to the
+            -- sweep: either hung up or taking a message. Claiming it then would race the
+            -- sweep's hangup, and a recording nobody stops.
+            AND c.missed = FALSE
             AND c.status NOT IN ('completed', 'failed')
           RETURNING s.room, c.provider_leg_ids",
     )
@@ -1443,7 +1447,7 @@ pub async fn answer_inbound(
             // claim back so the sweep still sees an unanswered call and closes it, rather
             // than leaving a call recorded as picked up that was never connected.
             tracing::warn!(call = %call_id, "inbound answer failed: {e:?}");
-            let _ = sqlx::query(
+            if let Err(re) = sqlx::query(
                 "UPDATE voip_calls
                     SET answered_by = NULL, user_id = NULL,
                         ring_deadline_at = now() + interval '5 seconds'
@@ -1452,7 +1456,12 @@ pub async fn answer_inbound(
             .bind(call_id)
             .bind(org_id)
             .execute(pool)
-            .await;
+            .await
+            {
+                // Without this the call has an answerer and no line: nothing would ever
+                // close it. Loud, because only a human can untangle it.
+                tracing::error!(call = %call_id, "could not release the claim after a failed answer: {re}");
+            }
             return Err(refuse(StatusCode::BAD_GATEWAY, "answer_failed"));
         }
     }

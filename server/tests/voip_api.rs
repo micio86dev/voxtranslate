@@ -5421,6 +5421,62 @@ async fn an_incoming_call_is_not_answered_until_a_person_picks_up() {
 }
 
 #[tokio::test]
+async fn a_carrier_retry_of_the_same_incoming_call_does_not_create_or_ring_twice() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing(&srv, org, &jwt, 5).await;
+    let ours = inbound_number(&srv, org).await;
+    let leg = format!("leg-{}", Uuid::new_v4());
+    let from = format!("+3932{:07}", rand_suffix());
+
+    // Same leg, a fresh event id each time — exactly what a carrier retry looks like.
+    ring_us(&srv, &leg, &from, &ours).await;
+    ring_us(&srv, &leg, &from, &ours).await;
+
+    let n: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM voip_calls WHERE $1 = ANY(provider_leg_ids) AND direction = 'inbound'",
+    )
+    .bind(&leg)
+    .fetch_one(&srv.pool)
+    .await
+    .unwrap();
+    assert_eq!(n, 1, "a retried webhook created a second call");
+}
+
+#[tokio::test]
+async fn the_sweep_does_not_close_a_call_somebody_has_just_answered() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing(&srv, org, &jwt, 5).await;
+    let ours = inbound_number(&srv, org).await;
+    let leg = format!("leg-{}", Uuid::new_v4());
+    ring_us(&srv, &leg, &format!("+3932{:07}", rand_suffix()), &ours).await;
+
+    // Past its deadline AND claimed: the state the race leaves behind.
+    sqlx::query(
+        "UPDATE voip_calls SET answered_by = $2, user_id = $2,
+                ring_deadline_at = now() - interval '1 second'
+          WHERE $1 = ANY(provider_leg_ids)",
+    )
+    .bind(&leg)
+    .bind(owner)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+    voxtranslate_server::voip::inbound::sweep_unanswered(
+        &srv.state,
+        &srv.pool,
+        srv.provider.as_ref().expect("mock").as_ref(),
+        50,
+    )
+    .await
+    .unwrap();
+    assert!(!hung_up(&srv, &leg), "a live, answered call was hung up");
+}
+
+#[tokio::test]
 async fn a_call_nobody_picks_up_and_that_is_not_taken_as_a_message_is_never_answered() {
     let srv = srv!();
     let (owner, jwt) = user(&srv).await;
