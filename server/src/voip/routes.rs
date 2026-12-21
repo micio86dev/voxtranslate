@@ -336,6 +336,8 @@ pub async fn quote(
         transcribe: body.transcribe,
         ai_analysis: body.ai_analysis,
         estimated_minutes: body.estimated_minutes.unwrap_or(10),
+        // A quote never dials, so it never needs the key.
+        attempt_key: None,
     };
     let intent = service::capture_intent(cfg, &world.org, &opts);
     let minutes = service::hold_minutes(opts.estimated_minutes, &world.org, cfg);
@@ -564,6 +566,10 @@ pub struct DialBody {
     ai_analysis: bool,
     #[serde(default)]
     estimated_minutes: Option<i32>,
+    /// One key per click of "Call"; a repeat returns the existing call. 8-100 printable
+    /// ASCII characters.
+    #[serde(default)]
+    attempt_key: Option<String>,
 }
 
 /// `POST …/voip/calls` — place a call.
@@ -577,6 +583,14 @@ pub async fn dial(
     require_role(pool, org_id, user.user_id, MEMBER).await?;
     let cfg = cfg(&state)?;
     let provider = provider(&state)?;
+
+    // The key is client-supplied and stored: bounded, and printable ASCII only.
+    if let Some(k) = body.attempt_key.as_deref() {
+        let ok = (8..=100).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_graphic());
+        if !ok {
+            return Err(refuse(StatusCode::BAD_REQUEST, "bad_attempt_key"));
+        }
+    }
 
     let dest = E164::parse(&body.destination).map_err(|e| err_response(VoipError::BadNumber(e)))?;
 
@@ -627,6 +641,7 @@ pub async fn dial(
         transcribe: body.transcribe,
         ai_analysis: body.ai_analysis,
         estimated_minutes: body.estimated_minutes.unwrap_or(10),
+        attempt_key: body.attempt_key.clone(),
     };
     let intent = service::capture_intent(cfg, &world.org, &opts);
     let minutes = service::hold_minutes(opts.estimated_minutes, &world.org, cfg);
