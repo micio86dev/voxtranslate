@@ -1289,6 +1289,118 @@ async fn diagnostics_explain_a_missing_price_and_never_place_a_call() {
     assert!(!body["destination"].as_str().unwrap().contains("771234567"));
 }
 
+#[tokio::test]
+async fn diagnostics_show_the_price_the_dialer_would_quote_for_a_tier() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing(&srv, org, &jwt, 5).await;
+    let url = format!(
+        "{}/diagnostics",
+        dial_url(&srv, org).trim_end_matches("/calls")
+    );
+
+    let d: Value = client()
+        .get(&url)
+        .query(&[("to", "+393201234567"), ("engine_id", "standard")])
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(d["engine"]["id"], "standard");
+    assert_eq!(d["quote"]["ok"], true, "{d}");
+    assert!(
+        d["quote"]["price_per_minute"].is_string() || d["quote"]["price_per_minute"].is_number()
+    );
+    assert!(d["quote"]["reserve_credits"].as_i64().unwrap() > 0);
+    assert_eq!(d["caller_id"]["ok"], true, "{d}");
+    assert!(d["provider"]["id"].is_string());
+
+    // …and it is the same price the dialer's quote endpoint gives.
+    let quote_url = format!("{}/quote", dial_url(&srv, org).trim_end_matches("/calls"));
+    let qt: Value = client()
+        .post(&quote_url)
+        .bearer_auth(&jwt)
+        .json(&json!({"destination": "+393201234567", "engine_id": "standard"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        d["quote"]["price_per_minute"].to_string(),
+        qt["price_per_minute"].to_string(),
+        "diagnostics and the dialer must quote the same number"
+    );
+
+    // A `+` that lost its percent-encoding arrives as a space and still works.
+    let d2: Value = client()
+        .get(&url)
+        .query(&[("to", " 393201234567")])
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(d2["country"], "IT");
+
+    // A tier that is not an engine is reported, not silently defaulted.
+    let d3: Value = client()
+        .get(&url)
+        .query(&[("to", "+393201234567"), ("engine_id", "no-such-tier")])
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(d3["engine"]["error"], "engine_not_available");
+    assert!(d3["quote"].is_null());
+}
+
+#[tokio::test]
+async fn diagnostics_are_hidden_from_non_members_and_plain_members() {
+    let srv = srv!();
+    let (owner, _) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    let url = format!(
+        "{}/diagnostics",
+        dial_url(&srv, org).trim_end_matches("/calls")
+    );
+
+    let (_, stranger) = user(&srv).await;
+    let res = client()
+        .get(&url)
+        .query(&[("to", "+393201234567")])
+        .bearer_auth(&stranger)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+    let (member, member_jwt) = user(&srv).await;
+    add_member(&srv, org, member, "member").await;
+    let res = client()
+        .get(&url)
+        .query(&[("to", "+393201234567")])
+        .bearer_auth(&member_jwt)
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        res.status() == StatusCode::FORBIDDEN || res.status() == StatusCode::NOT_FOUND,
+        "a plain member must not read admin diagnostics, got {}",
+        res.status()
+    );
+}
+
 // ---- concurrency caps (R6) ------------------------------------------------
 
 /// Turn the feature on for an org and give it a working rate deck, so a dial can actually
@@ -1762,7 +1874,7 @@ async fn a_dial_that_gets_through_the_gate_holds_credits_and_appears_in_history(
 // call. These two tests pin that a client-direct engine can never reach either place.
 
 #[tokio::test]
-async fn a_client_direct_engine_is_never_stored_as_a_phone_calls_engine() {
+async fn naming_a_client_direct_engine_is_refused_and_nothing_is_dialled_or_held() {
     let Some(srv) = setup_with_cartesia().await else {
         eprintln!("skipping — no DATABASE_URL");
         return;
@@ -1770,12 +1882,15 @@ async fn a_client_direct_engine_is_never_stored_as_a_phone_calls_engine() {
     let (owner, jwt) = user(&srv).await;
     let org = make_org(&srv, owner, "owner").await;
     enable_dialing(&srv, org, &jwt, 5).await;
+    let before_dials = dials_made(&srv);
+    let before: i32 = sqlx::query_scalar("SELECT credits_balance FROM organizations WHERE id = $1")
+        .bind(org)
+        .fetch_one(&srv.pool)
+        .await
+        .unwrap();
 
     let res = client()
-        .post(format!(
-            "{}/api/business/organizations/{org}/voip/calls",
-            base(&srv)
-        ))
+        .post(dial_url(&srv, org))
         .bearer_auth(&jwt)
         .json(&json!({
             "destination": "+393201234567",
@@ -1786,28 +1901,94 @@ async fn a_client_direct_engine_is_never_stored_as_a_phone_calls_engine() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), StatusCode::CREATED);
-    let created: Value = res.json().await.unwrap();
-    let call_id: Uuid = created["call_id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["error"], "engine_not_available_on_phone");
 
-    let stored_engine: String =
-        sqlx::query_scalar("SELECT engine_id FROM voip_calls WHERE id = $1")
-            .bind(call_id)
-            .fetch_one(&srv.pool)
-            .await
-            .unwrap();
+    // No silent substitution: no call row, no carrier request, no hold.
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM voip_calls WHERE org_id = $1")
+        .bind(org)
+        .fetch_one(&srv.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+    assert_eq!(dials_made(&srv), before_dials);
+    let after: i32 = sqlx::query_scalar("SELECT credits_balance FROM organizations WHERE id = $1")
+        .bind(org)
+        .fetch_one(&srv.pool)
+        .await
+        .unwrap();
+    assert_eq!(after, before);
+
+    // An id that is not an engine at all is refused too, rather than quietly defaulted.
+    let res = client()
+        .post(dial_url(&srv, org))
+        .bearer_auth(&jwt)
+        .json(&json!({
+            "destination": "+393201234567",
+            "source_language": "en",
+            "target_language": "it",
+            "engine_id": "no-such-tier",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     assert_eq!(
-        stored_engine, "standard",
-        "a client-direct engine must never be the engine of record for a phone leg — \
-         it would open a session that always fails and hang the call up on connect"
+        res.json::<Value>().await.unwrap()["error"],
+        "engine_not_available"
     );
 }
 
 #[tokio::test]
-async fn quoting_a_client_direct_engine_prices_it_as_the_default() {
-    // Same fix, the other handler: `quote` and `dial` share `resolve_for_phone` so the
-    // price the customer is shown and the engine the call is later dialled and billed
-    // against can never disagree.
+async fn quoting_a_client_direct_engine_is_refused_like_dialling_it() {
+    // `quote` and `dial` share `for_phone`, so the price shown and the engine billed can
+    // never disagree — and neither can ever quietly be a different tier from the one named.
+    let Some(srv) = setup_with_cartesia().await else {
+        eprintln!("skipping — no DATABASE_URL");
+        return;
+    };
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing(&srv, org, &jwt, 5).await;
+    let url = format!("{}/quote", dial_url(&srv, org).trim_end_matches("/calls"));
+
+    let res = client()
+        .post(&url)
+        .bearer_auth(&jwt)
+        .json(&json!({"destination": "+393201234567", "engine_id": "cartesia"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        res.json::<Value>().await.unwrap()["error"],
+        "engine_not_available_on_phone"
+    );
+
+    // Named Standard: used as named. Nothing named: the default, and nothing is "ignored".
+    for body in [
+        json!({"destination": "+393201234567", "engine_id": "standard"}),
+        json!({"destination": "+393201234567"}),
+    ] {
+        let q: Value = client()
+            .post(&url)
+            .bearer_auth(&jwt)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(q["engine_id"], "standard");
+        assert_eq!(q["ignored_default_engine"], Value::Null);
+        assert!(q["rate_stale"].is_boolean());
+    }
+}
+
+#[tokio::test]
+async fn an_org_default_tier_a_phone_cannot_run_is_set_aside_and_reported() {
     let Some(srv) = setup_with_cartesia().await else {
         eprintln!("skipping — no DATABASE_URL");
         return;
@@ -1816,25 +1997,48 @@ async fn quoting_a_client_direct_engine_prices_it_as_the_default() {
     let org = make_org(&srv, owner, "owner").await;
     enable_dialing(&srv, org, &jwt, 5).await;
 
+    // A row written before the settings check existed.
+    sqlx::query("UPDATE voip_org_settings SET default_engine_id = 'cartesia' WHERE org_id = $1")
+        .bind(org)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    let url = format!("{}/quote", dial_url(&srv, org).trim_end_matches("/calls"));
+    let q: Value = client()
+        .post(&url)
+        .bearer_auth(&jwt)
+        .json(&json!({"destination": "+393201234567"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(q["engine_id"], "standard");
+    assert_eq!(q["ignored_default_engine"], "cartesia");
+
+    // And the settings endpoint refuses to store one from now on.
     let res = client()
-        .post(format!(
-            "{}/api/business/organizations/{org}/voip/quote",
-            base(&srv)
+        .put(format!(
+            "{}/settings",
+            dial_url(&srv, org).trim_end_matches("/calls")
         ))
         .bearer_auth(&jwt)
         .json(&json!({
-            "destination": "+393201234567",
-            "engine_id": "cartesia",
+            "enabled": true,
+            "home_country": "IT",
+            "max_concurrent_per_user": 5,
+            "max_concurrent_per_org": 5,
+            "transcription_enabled": false,
+            "default_engine_id": "cartesia",
         }))
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
-    let quoted: Value = res.json().await.unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     assert_eq!(
-        quoted["engine_id"],
-        json!("standard"),
-        "a quote for a client-direct engine must price the engine that will actually run"
+        res.json::<Value>().await.unwrap()["error"],
+        "engine_not_available_on_phone"
     );
 }
 
