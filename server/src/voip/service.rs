@@ -570,6 +570,50 @@ pub fn capture_intent(cfg: &VoipConfig, org: &OrgSettings, opts: &DialOptions) -
     .normalised()
 }
 
+/// Why a capture the product offers is NOT happening on this call, one code per capture
+/// (`None` = it is happening, or nothing was asked for and nothing is owed).
+///
+/// Stored on the call so the detail page can say "not requested" or "turned off for your
+/// organisation" instead of hiding the section — a missing recording and a failed one used
+/// to look identical. Codes are stable machine strings; the dashboard owns the wording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CaptureReasons {
+    pub recording: Option<&'static str>,
+    pub transcription: Option<&'static str>,
+    pub ai_analysis: Option<&'static str>,
+}
+
+pub fn capture_reasons(cfg: &VoipConfig, org: &OrgSettings, opts: &DialOptions) -> CaptureReasons {
+    // The first thing standing in the way, in the order a customer can act on it: their own
+    // click, then their organisation's setting, then the deployment's.
+    let why = |asked: bool, org_on: bool, deployment_on: bool| -> Option<&'static str> {
+        if !asked {
+            Some("not_requested")
+        } else if !org_on {
+            Some("org_disabled")
+        } else if !deployment_on {
+            Some("deployment_disabled")
+        } else {
+            None
+        }
+    };
+    let transcription = why(
+        opts.transcribe,
+        org.transcription_enabled,
+        cfg.transcription_enabled,
+    );
+    let ai_analysis = match why(opts.ai_analysis, org.ai_analysis_enabled, true) {
+        // Asked for and allowed, but there is nothing to analyse without a transcript.
+        None if transcription.is_some() => Some("needs_transcript"),
+        other => other,
+    };
+    CaptureReasons {
+        recording: why(opts.record, org.recording_enabled, cfg.recording_enabled),
+        transcription,
+        ai_analysis,
+    }
+}
+
 /// Price a call without placing it.
 #[allow(clippy::too_many_arguments)]
 pub fn build_quote(
@@ -803,6 +847,7 @@ pub async fn dial(
     .await?
     .flatten();
 
+    let reasons = capture_reasons(cfg, &world.org, opts);
     let call_id: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO voip_calls
             (session_id, org_id, user_id, project_id, contact_id, provider, provider_region,
@@ -810,9 +855,10 @@ pub async fn dial(
              source_language, target_language, engine_id, eu_processing_required,
              status, consent_policy, consent_status, estimated_cost_usd,
              quoted_price_per_min, recording_status, transcription_status,
-             ai_analysis_requested, attempt_key, quote_snapshot)
+             ai_analysis_requested, attempt_key, quote_snapshot,
+             recording_reason, transcription_reason, ai_analysis_reason)
          VALUES ($1, $2, $3, $4, $22, $5, $6, 'outbound', $7, $8, $9, $10, $11, $12, $13, $14,
-                 'created', $15, $16, $17, $18, $19, $20, $21, $23, $24)
+                 'created', $15, $16, $17, $18, $19, $20, $21, $23, $24, $25, $26, $27)
          ON CONFLICT (org_id, attempt_key) WHERE attempt_key IS NOT NULL DO NOTHING
          RETURNING id",
     )
@@ -842,6 +888,9 @@ pub async fn dial(
     .bind(contact_id)
     .bind(opts.attempt_key.as_deref())
     .bind(quote_snapshot(opts, quote, &world.rate_detail))
+    .bind(reasons.recording)
+    .bind(reasons.transcription)
+    .bind(reasons.ai_analysis)
     .fetch_optional(&mut *tx)
     .await?;
     // `None` = a concurrent request with the same attempt key inserted first and the unique
@@ -1516,6 +1565,60 @@ mod tests {
             ConsentPolicy::PressKey,
             "a default must never mean capture silently"
         );
+    }
+
+    #[test]
+    fn a_capture_that_is_off_says_why_in_the_order_a_customer_can_act_on_it() {
+        let mut c = cfg();
+        let mut org = OrgSettings::default_for_new_org();
+        let mut opts = DialOptions {
+            destination: "+393201234567".into(),
+            source_language: "it".into(),
+            target_language: "en".into(),
+            engine_id: "standard".into(),
+            project_id: None,
+            caller_id: None,
+            record: false,
+            transcribe: false,
+            ai_analysis: false,
+            estimated_minutes: 10,
+            attempt_key: None,
+        };
+
+        // Nothing ticked: the customer's own click is the first reason.
+        let r = capture_reasons(&c, &org, &opts);
+        assert_eq!(r.recording, Some("not_requested"));
+        assert_eq!(r.transcription, Some("not_requested"));
+        assert_eq!(r.ai_analysis, Some("not_requested"));
+
+        // Ticked, but the organisation has it off: that is the next thing in the way.
+        opts.record = true;
+        opts.transcribe = true;
+        opts.ai_analysis = true;
+        org.recording_enabled = false;
+        org.transcription_enabled = false;
+        org.ai_analysis_enabled = false;
+        let r = capture_reasons(&c, &org, &opts);
+        assert_eq!(r.recording, Some("org_disabled"));
+        assert_eq!(r.transcription, Some("org_disabled"));
+        assert_eq!(r.ai_analysis, Some("org_disabled"));
+
+        // Organisation on, deployment off.
+        org.recording_enabled = true;
+        org.transcription_enabled = true;
+        org.ai_analysis_enabled = true;
+        c.recording_enabled = false;
+        c.transcription_enabled = false;
+        let r = capture_reasons(&c, &org, &opts);
+        assert_eq!(r.recording, Some("deployment_disabled"));
+        assert_eq!(r.transcription, Some("deployment_disabled"));
+        // AI is allowed, but with no transcript there is nothing to analyse.
+        assert_eq!(r.ai_analysis, Some("needs_transcript"));
+
+        // Everything on: no reason at all.
+        c.recording_enabled = true;
+        c.transcription_enabled = true;
+        assert_eq!(capture_reasons(&c, &org, &opts), CaptureReasons::default());
     }
 
     #[test]

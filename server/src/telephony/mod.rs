@@ -335,6 +335,9 @@ pub enum ProviderEventKind {
     MediaStarted,
     MediaStopped,
     RecordingStarted,
+    /// The provider could not record (or could not finish writing the file). The call goes
+    /// on; only the recording is lost, and the customer must be told so.
+    RecordingFailed,
     RecordingSaved {
         /// Where the carrier put it. Operational and reconciliation value only — never
         /// served to a client, because on some carriers this URL is publicly fetchable.

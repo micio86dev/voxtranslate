@@ -49,7 +49,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/business/organizations/{org_id}/voip/calls/{call_id}/recording",
-            get(recording_url),
+            get(recording_url).delete(delete_recording),
         )
         .route(
             "/api/business/organizations/{org_id}/voip/calls/{call_id}/answer",
@@ -343,6 +343,7 @@ pub async fn quote(
         attempt_key: None,
     };
     let intent = service::capture_intent(cfg, &world.org, &opts);
+    let reasons = service::capture_reasons(cfg, &world.org, &opts);
     let minutes = service::hold_minutes(opts.estimated_minutes, &world.org, cfg);
 
     let subscription_active = crate::business::credits::org_subscription_active(pool, org_id)
@@ -437,6 +438,13 @@ pub async fn quote(
         "rate_age_days": world.rate_detail.age_secs.map(|s| s / 86_400),
         "recording": intent.recording,
         "transcription": intent.transcription,
+        // Per capture, why it is NOT on for this quote (null = it is). The dialer greys the
+        // option and says why instead of letting a ticked box silently do nothing.
+        "capture_blocked": {
+            "recording": reasons.recording,
+            "transcription": reasons.transcription,
+            "ai_analysis": reasons.ai_analysis,
+        },
         "consent_policy": world.org.consent_policy.as_str(),
         "disclosure_language": disclosure.body.map(|_| disclosure.language.clone()),
     }))
@@ -1054,6 +1062,16 @@ struct CallDetailRow {
     quote_snapshot: Option<serde_json::Value>,
     /// The carrier's leg ids, for a support conversation with the provider.
     provider_leg_ids: Vec<String>,
+    /// Why each capture is NOT happening (`not_requested`, `org_disabled`,
+    /// `deployment_disabled`, `needs_transcript`), or null when it is. Lets the detail page
+    /// explain an absent recording instead of hiding the section.
+    recording_reason: Option<String>,
+    transcription_reason: Option<String>,
+    ai_analysis_reason: Option<String>,
+    /// The analysis job's own state, so a failure is visible and bounded.
+    ai_analysis_attempts: i32,
+    ai_analysis_error: Option<String>,
+    recording_error: Option<String>,
     quoted_price_per_min: Option<Decimal>,
     /// `"pending"` until the provider rates the leg, then `"final"`.
     ///
@@ -1112,6 +1130,8 @@ pub async fn detail(
                 c.started_at, c.answered_at, c.ended_at, c.duration_seconds, c.credits_consumed,
                 c.caller_e164, c.reserved_credits, c.hangup_cause, c.sip_code,
                 c.consent_method, c.quote_snapshot, c.provider_leg_ids,
+                c.recording_reason, c.transcription_reason, c.ai_analysis_reason,
+                c.ai_analysis_attempts, c.ai_analysis_error, c.recording_error,
                 c.quoted_price_per_min,
                 CASE WHEN c.actual_provider_cost_usd IS NULL THEN 'pending' ELSE 'final' END
                     AS cost_status,
@@ -1196,11 +1216,24 @@ pub async fn recording_url(
     };
 
     match telephony.recording_download_url(&recording_id).await {
-        Ok(Some(dl)) => Ok(Json(json!({
-            "url": dl.url,
-            "expires_at": dl.expires_at.to_rfc3339(),
-        }))
-        .into_response()),
+        Ok(Some(dl)) => {
+            // Listening to a recorded conversation is itself an auditable act: who, which
+            // call, when. The URL is never logged.
+            crate::business::audit::log_audit_event(
+                pool,
+                org_id,
+                user.user_id,
+                "voip.recording.played",
+                "voip_call",
+                call_id,
+                json!({}),
+            );
+            Ok(Json(json!({
+                "url": dl.url,
+                "expires_at": dl.expires_at.to_rfc3339(),
+            }))
+            .into_response())
+        }
         // The provider has nothing to hand out (purged there, or no link yet) — same
         // refusal as "not saved" above; the caller cannot tell these apart and does not
         // need to.
@@ -1210,6 +1243,63 @@ pub async fn recording_url(
             Err(refuse(StatusCode::BAD_GATEWAY, "recording_unavailable"))
         }
     }
+}
+
+/// `DELETE …/voip/calls/{id}/recording` (admin+) — erase a call's recording now.
+///
+/// Bytes first, pointer second, exactly as the retention sweep does: the carrier's copy is
+/// deleted before the handle is forgotten, so a failed delete leaves the handle in place to
+/// retry rather than stranding audio nobody can name. The call, its transcript and its
+/// billing are untouched — only the audio goes.
+pub async fn delete_recording(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((org_id, call_id)): Path<(Uuid, Uuid)>,
+) -> Result<Response, Response> {
+    let pool = require_pool(&state)?;
+    require_role(pool, org_id, user.user_id, ADMIN).await?;
+    let telephony = provider(&state)?;
+
+    let row: Option<(Option<String>,)> = sqlx::query_as(
+        "SELECT provider_recording_id FROM voip_calls WHERE id = $1 AND org_id = $2",
+    )
+    .bind(call_id)
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(db_err)?;
+    let Some((handle,)) = row else {
+        return Err(not_found("call not found"));
+    };
+    let Some(handle) = handle else {
+        return Err(refuse(StatusCode::NOT_FOUND, "recording_unavailable"));
+    };
+
+    if let Err(e) = telephony.delete_recording(&handle).await {
+        tracing::error!(%call_id, error = %e, "recording delete failed at the provider");
+        return Err(refuse(StatusCode::BAD_GATEWAY, "recording_delete_failed"));
+    }
+    sqlx::query(
+        "UPDATE voip_calls
+            SET recording_status = 'deleted', provider_recording_id = NULL,
+                provider_recording_url = NULL, updated_at = now()
+          WHERE id = $1",
+    )
+    .bind(call_id)
+    .execute(pool)
+    .await
+    .map_err(db_err)?;
+
+    crate::business::audit::log_audit_event(
+        pool,
+        org_id,
+        user.user_id,
+        "voip.recording.deleted",
+        "voip_call",
+        call_id,
+        json!({}),
+    );
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 #[derive(Debug, Serialize, FromRow)]

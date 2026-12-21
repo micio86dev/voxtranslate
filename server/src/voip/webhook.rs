@@ -361,6 +361,20 @@ async fn apply_side_effects(
                 tracing::info!(%call_id, "recipient hung up before answering the consent question");
             }
         }
+        ProviderEventKind::RecordingFailed => {
+            // Never downgrade a recording that already landed: a late error for a retried
+            // attempt must not erase a file we hold.
+            sqlx::query(
+                "UPDATE voip_calls
+                    SET recording_status = 'failed', recording_error = 'provider_error',
+                        updated_at = now()
+                  WHERE id = $1 AND recording_status IN ('pending', 'recording')",
+            )
+            .bind(call_id)
+            .execute(&mut **tx)
+            .await?;
+            tracing::warn!(%call_id, "the provider could not record this call");
+        }
         ProviderEventKind::RecordingStarted => {
             sqlx::query(
                 "UPDATE voip_calls
@@ -574,6 +588,12 @@ pub async fn run_sweep(state: crate::AppState, interval: std::time::Duration, ba
             Err(e) => tracing::error!(error = %e, "voip settlement sweep failed"),
         }
 
+        match settle_ai_analysis_state(pool, batch).await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(count = n, "settled AI analysis states"),
+            Err(e) => tracing::error!(error = %e, "voip ai analysis state sweep failed"),
+        }
+
         match enqueue_ai_analysis(&state, batch).await {
             Ok(0) => {}
             Ok(n) => tracing::info!(count = n, "queued AI analysis for finished calls"),
@@ -588,6 +608,127 @@ pub async fn run_sweep(state: crate::AppState, interval: std::time::Duration, ba
             }
         }
     }
+}
+
+/// Most times an analysis is retried before it is reported as failed.
+const AI_MAX_ATTEMPTS: i32 = 3;
+
+/// How long after a call ends we keep waiting for a transcript before saying there is none.
+const AI_TRANSCRIPT_WAIT_MINS: i32 = 15;
+
+/// Give every requested analysis an honest end state, in three passes.
+///
+/// Before this, an analysis that could not run looked exactly like one that had not run
+/// YET: the dashboard showed "generating" for ever. A call with nothing to analyse, a job
+/// that failed transiently and a job that failed for good are three different facts and the
+/// customer is owed the right one.
+///
+/// 1. **No transcript** — the call ended long enough ago that none is coming (capture was
+///    declined, or the engine produced no speech). Recorded as `no_transcript` and the call
+///    is stamped so the enqueue sweep stops reconsidering it.
+/// 2. **Transient failure** — the model or the platform failed BEFORE any charge (the report
+///    deducts credits only after it has generated), so retrying costs the customer nothing.
+///    Up to [`AI_MAX_ATTEMPTS`], then it stays failed.
+/// 3. **Final failure** — a non-transient error, or retries used up: the job's reason is
+///    copied onto the call so the detail page can show it.
+pub async fn settle_ai_analysis_state(pool: &Pool, limit: i64) -> Result<usize, sqlx::Error> {
+    let limit = limit.clamp(1, 200);
+    let mut touched = 0usize;
+
+    let none = sqlx::query(
+        "UPDATE voip_calls c
+            SET ai_analysis_enqueued_at = COALESCE(c.ai_analysis_enqueued_at, now()),
+                ai_analysis_error = 'no_transcript', updated_at = now()
+          WHERE c.id IN (
+                SELECT c2.id FROM voip_calls c2
+                 WHERE c2.ai_analysis_requested AND c2.ai_analysis_enqueued_at IS NULL
+                   AND c2.ai_analysis_error IS NULL
+                   AND c2.status IN ('completed', 'failed')
+                   AND c2.ended_at < now() - make_interval(mins => $1)
+                   AND NOT EXISTS (SELECT 1 FROM transcript_events te
+                                    WHERE te.session_id = c2.session_id
+                                      AND te.event_type = 'speech')
+                 LIMIT $2)",
+    )
+    .bind(AI_TRANSCRIPT_WAIT_MINS)
+    .bind(limit)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    touched += none as usize;
+
+    // Transient: re-open the call for the enqueue sweep. The failed job row is reclaimed by
+    // `ai::jobs::claim`, which treats a terminal job as free.
+    let retried = sqlx::query(
+        "UPDATE voip_calls c
+            SET ai_analysis_enqueued_at = NULL,
+                ai_analysis_attempts = c.ai_analysis_attempts + 1,
+                ai_analysis_last_attempt_at = now(), ai_analysis_error = NULL,
+                updated_at = now()
+          WHERE c.id IN (
+                SELECT c2.id FROM voip_calls c2
+                  JOIN ai_jobs j ON j.session_id = c2.session_id
+                                AND j.feature IN ('report', 'sentiment')
+                 WHERE c2.ai_analysis_requested AND c2.ai_analysis_enqueued_at IS NOT NULL
+                   AND j.status = 'failed' AND j.error IN ('groq', 'unavailable', 'db')
+                   AND c2.ai_analysis_attempts < $1
+                   -- Back off: 2, 4, 6 minutes after the last attempt.
+                   AND COALESCE(c2.ai_analysis_last_attempt_at, j.updated_at)
+                       < now() - make_interval(mins => 2 * (c2.ai_analysis_attempts + 1))
+                 LIMIT $2)",
+    )
+    .bind(AI_MAX_ATTEMPTS)
+    .bind(limit)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    touched += retried as usize;
+
+    // A transcript that finished empty. `live → ready` happens at hangup whether or not a
+    // single line was written, so "ready" with nothing behind it read as a transcript that
+    // exists. Left alone until the room has closed (the writer can still be finishing), then
+    // named for what it is.
+    let empty = sqlx::query(
+        "UPDATE voip_calls c
+            SET transcription_status = 'failed', transcription_reason = 'no_speech_captured',
+                updated_at = now()
+          WHERE c.id IN (
+                SELECT c2.id FROM voip_calls c2
+                 WHERE c2.transcription_status = 'ready'
+                   AND c2.transcription_reason IS NULL
+                   AND c2.status IN ('completed', 'failed')
+                   AND c2.ended_at < now() - make_interval(mins => $1)
+                   AND NOT EXISTS (SELECT 1 FROM transcript_events te
+                                    WHERE te.session_id = c2.session_id
+                                      AND te.event_type = 'speech')
+                 LIMIT $2)",
+    )
+    .bind(AI_TRANSCRIPT_WAIT_MINS)
+    .bind(limit)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    touched += empty as usize;
+
+    // Final: a failure that will not be retried is written onto the call.
+    let failed = sqlx::query(
+        "UPDATE voip_calls c
+            SET ai_analysis_error = j.error, updated_at = now()
+           FROM ai_jobs j
+          WHERE j.session_id = c.session_id AND j.feature IN ('report', 'sentiment')
+            AND j.status = 'failed' AND c.ai_analysis_requested
+            AND c.ai_analysis_enqueued_at IS NOT NULL
+            AND c.ai_analysis_error IS DISTINCT FROM j.error
+            AND (j.error NOT IN ('groq', 'unavailable', 'db')
+                 OR c.ai_analysis_attempts >= $1)",
+    )
+    .bind(AI_MAX_ATTEMPTS)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    touched += failed as usize;
+
+    Ok(touched)
 }
 
 /// Enqueue the AI analysis for finished calls whose caller asked for one (spec 0111, R23).
@@ -1070,6 +1211,7 @@ fn lifecycle_event(kind: &ProviderEventKind) -> Option<CallEvent> {
         // lifecycle. Recorded, but they move nothing.
         ProviderEventKind::MediaStopped
         | ProviderEventKind::RecordingStarted
+        | ProviderEventKind::RecordingFailed
         | ProviderEventKind::RecordingSaved { .. }
         | ProviderEventKind::Dtmf { .. }
         | ProviderEventKind::Unhandled { .. } => return None,
@@ -1099,6 +1241,7 @@ fn event_type_name(kind: &ProviderEventKind) -> String {
         ProviderEventKind::MediaStarted => "media_started".into(),
         ProviderEventKind::MediaStopped => "media_stopped".into(),
         ProviderEventKind::RecordingStarted => "recording_started".into(),
+        ProviderEventKind::RecordingFailed => "recording_failed".into(),
         ProviderEventKind::RecordingSaved { .. } => "recording_saved".into(),
         ProviderEventKind::Dtmf { .. } => "dtmf".into(),
         ProviderEventKind::Incoming { .. } => "incoming".into(),
@@ -1585,6 +1728,224 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_recording_error_is_recorded_but_never_erases_a_recording_we_hold() {
+        let Some(f) = setup(1000, "0.60").await else {
+            eprintln!("skipping — no DATABASE_URL");
+            return;
+        };
+        sqlx::query("UPDATE voip_calls SET recording_status = 'recording' WHERE id = $1")
+            .bind(f.call)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        apply(&f.pool, &f.event("r1", ProviderEventKind::RecordingFailed))
+            .await
+            .unwrap();
+        let (st, err): (String, Option<String>) = sqlx::query_as(
+            "SELECT recording_status, recording_error FROM voip_calls WHERE id = $1",
+        )
+        .bind(f.call)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(st, "failed");
+        assert_eq!(err.as_deref(), Some("provider_error"));
+
+        // A recording that was saved is never downgraded by a late error.
+        sqlx::query("UPDATE voip_calls SET recording_status = 'saved' WHERE id = $1")
+            .bind(f.call)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        apply(&f.pool, &f.event("r2", ProviderEventKind::RecordingFailed))
+            .await
+            .unwrap();
+        let st: String =
+            sqlx::query_scalar("SELECT recording_status FROM voip_calls WHERE id = $1")
+                .bind(f.call)
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+        assert_eq!(st, "saved");
+    }
+
+    /// A finished call that asked for an analysis, for the settle-state tests.
+    async fn finished_with_analysis(f: &Fx, minutes_ago: i32) {
+        sqlx::query(
+            "UPDATE voip_calls SET status = 'completed', ai_analysis_requested = TRUE,
+                 transcription_status = 'ready',
+                 ended_at = now() - make_interval(mins => $2) WHERE id = $1",
+        )
+        .bind(f.call)
+        .bind(minutes_ago)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_analysis_with_nothing_to_analyse_ends_as_no_transcript_not_as_pending() {
+        let Some(f) = setup(1000, "0.60").await else {
+            eprintln!("skipping — no DATABASE_URL");
+            return;
+        };
+        // Too soon: a transcript may still be arriving.
+        finished_with_analysis(&f, 1).await;
+        settle_ai_analysis_state(&f.pool, 200).await.unwrap();
+        let e: Option<String> =
+            sqlx::query_scalar("SELECT ai_analysis_error FROM voip_calls WHERE id = $1")
+                .bind(f.call)
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+        assert_eq!(e, None);
+
+        finished_with_analysis(&f, 30).await;
+        settle_ai_analysis_state(&f.pool, 200).await.unwrap();
+        let (e, enq, ts, tr): (
+            Option<String>,
+            Option<chrono::DateTime<Utc>>,
+            String,
+            Option<String>,
+        ) = sqlx::query_as(
+            "SELECT ai_analysis_error, ai_analysis_enqueued_at, transcription_status,
+                        transcription_reason FROM voip_calls WHERE id = $1",
+        )
+        .bind(f.call)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(e.as_deref(), Some("no_transcript"));
+        assert!(
+            enq.is_some(),
+            "stamped so the enqueue sweep stops looking at it"
+        );
+        // And the transcript that "finished" with no speech says so.
+        assert_eq!(ts, "failed");
+        assert_eq!(tr.as_deref(), Some("no_speech_captured"));
+    }
+
+    /// One line of speech, so the call has a transcript and a concurrent "no transcript" pass
+    /// (the sweep is global and the test database is shared) cannot claim it.
+    async fn with_speech(f: &Fx) {
+        sqlx::query(
+            "INSERT INTO transcript_events
+                (session_id, event_type, speaker_peer_id, speaker_name, original_text,
+                 original_lang, ts)
+             VALUES ($1, 'speech', 'p', 'P', 'hello', 'en', now())",
+        )
+        .bind(f.session)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    }
+
+    async fn failed_job(f: &Fx, error: &str) {
+        let user: Uuid = sqlx::query_scalar("SELECT user_id FROM voip_calls WHERE id = $1")
+            .bind(f.call)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO ai_jobs (session_id, user_id, feature, params_key, status, error,
+                                  updated_at)
+             VALUES ($1, $2, 'report', 'md', 'failed', $3, now() - interval '1 hour')
+             ON CONFLICT (session_id, feature, params_key)
+             DO UPDATE SET status = 'failed', error = $3, updated_at = now() - interval '1 hour'",
+        )
+        .bind(f.session)
+        .bind(user)
+        .bind(error)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_transient_analysis_failure_is_retried_a_bounded_number_of_times_then_reported() {
+        let Some(f) = setup(1000, "0.60").await else {
+            eprintln!("skipping — no DATABASE_URL");
+            return;
+        };
+        sqlx::query(
+            "UPDATE voip_calls SET status = 'completed', ai_analysis_requested = TRUE,
+                 ai_analysis_enqueued_at = now() - interval '2 hours', ended_at = now() - interval '2 hours'
+             WHERE id = $1",
+        )
+        .bind(f.call)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        with_speech(&f).await;
+        failed_job(&f, "groq").await;
+
+        // Attempt 1: re-opened for the enqueue sweep, error cleared.
+        settle_ai_analysis_state(&f.pool, 200).await.unwrap();
+        let (n, enq): (i32, Option<chrono::DateTime<Utc>>) = sqlx::query_as(
+            "SELECT ai_analysis_attempts, ai_analysis_enqueued_at FROM voip_calls WHERE id = $1",
+        )
+        .bind(f.call)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        // At least once: the sweep is global and the database is shared, so a concurrent
+        // test's pass may have run it too. What matters is that it was re-opened.
+        assert!(n >= 1, "attempts {n}");
+        assert!(enq.is_none(), "re-opened so the sweep claims the job again");
+
+        // The sweep ran and failed again, three times over: no more retries, and the
+        // reason is on the call.
+        sqlx::query(
+            "UPDATE voip_calls SET ai_analysis_attempts = 3,
+                 ai_analysis_enqueued_at = now() - interval '1 hour' WHERE id = $1",
+        )
+        .bind(f.call)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        failed_job(&f, "groq").await;
+        settle_ai_analysis_state(&f.pool, 200).await.unwrap();
+        let (n, e): (i32, Option<String>) = sqlx::query_as(
+            "SELECT ai_analysis_attempts, ai_analysis_error FROM voip_calls WHERE id = $1",
+        )
+        .bind(f.call)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(n, 3, "bounded");
+        assert_eq!(e.as_deref(), Some("groq"));
+    }
+
+    #[tokio::test]
+    async fn a_failure_that_is_not_transient_is_reported_at_once_and_never_retried() {
+        let Some(f) = setup(1000, "0.60").await else {
+            eprintln!("skipping — no DATABASE_URL");
+            return;
+        };
+        sqlx::query(
+            "UPDATE voip_calls SET status = 'completed', ai_analysis_requested = TRUE,
+                 ai_analysis_enqueued_at = now() - interval '2 hours', ended_at = now() - interval '2 hours'
+             WHERE id = $1",
+        )
+        .bind(f.call)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        with_speech(&f).await;
+        failed_job(&f, "insufficient_credits").await;
+        settle_ai_analysis_state(&f.pool, 200).await.unwrap();
+        let (n, e): (i32, Option<String>) = sqlx::query_as(
+            "SELECT ai_analysis_attempts, ai_analysis_error FROM voip_calls WHERE id = $1",
+        )
+        .bind(f.call)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(n, 0);
+        assert_eq!(e.as_deref(), Some("insufficient_credits"));
+    }
+
+    #[tokio::test]
     async fn a_call_stuck_in_ending_is_completed_billed_and_settled_exactly_once() {
         let Some(f) = setup(1000, "0.60").await else {
             eprintln!("skipping — no DATABASE_URL");
@@ -1606,8 +1967,9 @@ mod tests {
         .unwrap();
 
         // A wide batch: the database is shared, and the oldest stuck rows go first.
-        let closed = close_stuck_ending_calls(&f.pool, 200).await.unwrap();
-        assert!(closed.contains(&f.call));
+        // Another test's pass may close this row first (the reaper is global and the
+        // database shared), so the outcome is asserted, not who produced it.
+        close_stuck_ending_calls(&f.pool, 200).await.unwrap();
         assert_eq!(status(&f.pool, f.call).await, "completed");
         let (credits, cause): (i32, Option<String>) =
             sqlx::query_as("SELECT credits_consumed, hangup_cause FROM voip_calls WHERE id = $1")

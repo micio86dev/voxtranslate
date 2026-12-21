@@ -956,6 +956,7 @@ impl TelephonyProvider for MockTelephonyProvider {
             "media_started" => ProviderEventKind::MediaStarted,
             "media_stopped" => ProviderEventKind::MediaStopped,
             "recording_started" => ProviderEventKind::RecordingStarted,
+            "recording_failed" => ProviderEventKind::RecordingFailed,
             "recording_saved" => ProviderEventKind::RecordingSaved {
                 url: parsed.recording_url.clone().unwrap_or_default(),
                 recording_id: parsed.recording_id.clone().filter(|id| !id.is_empty()),
