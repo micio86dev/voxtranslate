@@ -1062,6 +1062,22 @@ pub async fn warn_on_rate_deck(pool: &Pool, provider: &str, max_age_secs: i64) {
     }
 }
 
+/// Log, once, the SHAPE of the provider's usage-report API (field names and types only).
+///
+/// A cost parser written against a shape nobody has seen reads as a verified capability and
+/// is not one. This puts the real shape in the deployment's own log, read-only and with no
+/// value in it, so the parser that follows is written against evidence.
+pub async fn log_usage_shape(provider: std::sync::Arc<dyn crate::telephony::TelephonyProvider>) {
+    match provider.probe_usage_reports().await {
+        Ok(shape) => tracing::info!(
+            options = ?shape.options,
+            fields = ?shape.fields,
+            "voip usage-report shape (names and types only)"
+        ),
+        Err(e) => tracing::warn!("voip usage-report probe did not answer: {e}"),
+    }
+}
+
 /// Re-check the rate deck on a timer, not only at boot.
 ///
 /// A boot-time warning is only seen by a deployment that restarts. This one has to survive
