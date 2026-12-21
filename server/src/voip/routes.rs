@@ -280,7 +280,15 @@ pub async fn quote(
 
     let dest = E164::parse(&body.destination).map_err(|e| err_response(VoipError::BadNumber(e)))?;
 
-    let world = service::load_world(pool, cfg, org_id, user.user_id, &dest)
+    let origin = origin_digits(
+        pool,
+        org_id,
+        body.caller_id.as_deref(),
+        provider.metadata().default_caller_id.as_deref(),
+    )
+    .await
+    .map_err(db_err)?;
+    let world = service::load_world(pool, cfg, org_id, user.user_id, &dest, origin.as_deref())
         .await
         .map_err(db_err)?;
 
@@ -421,7 +429,15 @@ pub async fn dial(
 
     let dest = E164::parse(&body.destination).map_err(|e| err_response(VoipError::BadNumber(e)))?;
 
-    let world = service::load_world(pool, cfg, org_id, user.user_id, &dest)
+    let origin = origin_digits(
+        pool,
+        org_id,
+        body.caller_id.as_deref(),
+        provider.metadata().default_caller_id.as_deref(),
+    )
+    .await
+    .map_err(db_err)?;
+    let world = service::load_world(pool, cfg, org_id, user.user_id, &dest, origin.as_deref())
         .await
         .map_err(db_err)?;
 
@@ -535,6 +551,37 @@ pub async fn dial(
         .into_response())
 }
 
+/// Digits of the number a call would be placed FROM, for origination-aware pricing.
+/// Soft by design: it never refuses (that is `resolve_caller_id`'s job) and an org with no
+/// number yet simply prices from the global row.
+async fn origin_digits(
+    pool: &crate::db::Pool,
+    org_id: Uuid,
+    requested: Option<&str>,
+    provider_default: Option<&str>,
+) -> Result<Option<String>, sqlx::Error> {
+    let owned: Option<String> = sqlx::query_scalar(
+        "SELECT e164 FROM voip_numbers
+         WHERE org_id = $1 AND status <> 'released' AND outbound_enabled
+           AND verification_status = 'verified' AND ($2::text IS NULL OR e164 = $2)
+         ORDER BY is_default DESC, created_at
+         LIMIT 1",
+    )
+    .bind(org_id)
+    .bind(requested)
+    .fetch_optional(pool)
+    .await?;
+    Ok(owned
+        .or_else(|| {
+            requested
+                .is_none()
+                .then(|| provider_default.map(str::to_string))
+                .flatten()
+        })
+        .map(|n| n.chars().filter(char::is_ascii_digit).collect::<String>())
+        .filter(|d| !d.is_empty()))
+}
+
 /// Resolve the presented caller id from numbers the org actually owns.
 async fn resolve_caller_id(
     pool: &crate::db::Pool,
@@ -545,7 +592,7 @@ async fn resolve_caller_id(
     let row: Option<String> = match requested {
         Some(want) => sqlx::query_scalar(
             "SELECT e164 FROM voip_numbers
-             WHERE org_id = $1 AND e164 = $2 AND outbound_enabled
+             WHERE org_id = $1 AND e164 = $2 AND outbound_enabled AND status <> 'released'
                AND verification_status = 'verified'",
         )
         .bind(org_id)
@@ -555,7 +602,8 @@ async fn resolve_caller_id(
         .map_err(db_err)?,
         None => sqlx::query_scalar(
             "SELECT e164 FROM voip_numbers
-             WHERE org_id = $1 AND outbound_enabled AND verification_status = 'verified'
+             WHERE org_id = $1 AND outbound_enabled AND status <> 'released'
+               AND verification_status = 'verified'
              ORDER BY is_default DESC, created_at
              LIMIT 1",
         )

@@ -341,6 +341,12 @@ pub struct VoipConfig {
     /// note at `from_env`, and do not shorten it below the cadence at which a human can
     /// actually re-import the deck.
     pub rate_max_age_secs: i64,
+    /// A rate older than `rate_max_age_secs` but younger than this is still priced, with
+    /// `rate_stale_margin` added, instead of refusing every call while a human re-imports
+    /// the deck (`VOIP_RATE_STALE_MAX_AGE_SECS`, default 180 days).
+    pub rate_stale_max_age_secs: i64,
+    /// Fraction added to a stale rate (`VOIP_RATE_STALE_MARGIN`, default 0.25).
+    pub rate_stale_margin: f64,
     /// Webhook timestamp tolerance, seconds (`VOIP_WEBHOOK_TOLERANCE_SECS`).
     pub webhook_tolerance_secs: i64,
     /// HMAC key for pseudonymising phone numbers in logs, metrics and analytics
@@ -403,6 +409,8 @@ impl std::fmt::Debug for VoipConfig {
                 &self.media_streaming_cost_per_minute,
             )
             .field("rate_max_age_secs", &self.rate_max_age_secs)
+            .field("rate_stale_max_age_secs", &self.rate_stale_max_age_secs)
+            .field("rate_stale_margin", &self.rate_stale_margin)
             .field("webhook_tolerance_secs", &self.webhook_tolerance_secs)
             // Never the key itself — see the struct's own note.
             .field("pseudonym_key", &"<redacted>")
@@ -506,6 +514,8 @@ impl VoipConfig {
             // warned about days ahead (`voip::service::warn_on_rate_deck`) instead of
             // being discovered by a customer.
             rate_max_age_secs: parse_or("VOIP_RATE_MAX_AGE_SECS", 2_592_000i64),
+            rate_stale_max_age_secs: parse_or("VOIP_RATE_STALE_MAX_AGE_SECS", 15_552_000i64),
+            rate_stale_margin: parse_or("VOIP_RATE_STALE_MARGIN", 0.25f64),
             webhook_tolerance_secs: parse_or("VOIP_WEBHOOK_TOLERANCE_SECS", 300i64),
             pseudonym_key: key,
             media_ticket_key: ticket_key,
@@ -563,6 +573,8 @@ impl VoipConfig {
             storage_cost_per_minute: 0.0,
             media_streaming_cost_per_minute: 0.0,
             rate_max_age_secs: 86_400,
+            rate_stale_max_age_secs: 86_400,
+            rate_stale_margin: 0.25,
             webhook_tolerance_secs: 300,
             pseudonym_key: b"test-pseudonym-key".to_vec(),
             media_ticket_key: b"test-media-ticket-key".to_vec(),

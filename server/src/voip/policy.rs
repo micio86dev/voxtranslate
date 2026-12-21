@@ -283,6 +283,8 @@ mod tests {
             cost_per_minute: cost.parse().unwrap(),
             description: "test".into(),
             fetched_at: Utc::now(),
+            origination: String::new(),
+            stale: false,
         }
     }
 

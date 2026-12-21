@@ -1138,7 +1138,7 @@ async fn enable_dialing(srv: &Server, org: Uuid, jwt: &str, max_per_user: i64) {
     sqlx::query(
         "INSERT INTO voip_rates (provider, prefix, description, cost_per_minute, fetched_at)
          VALUES ('mock', '39', 'Italy', 0.010, now())
-         ON CONFLICT (provider, prefix) DO UPDATE SET fetched_at = now()",
+         ON CONFLICT (provider, prefix, origination) DO UPDATE SET fetched_at = now()",
     )
     .execute(&srv.pool)
     .await

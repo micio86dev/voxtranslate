@@ -297,41 +297,110 @@ pub async fn daily_spend(pool: &Pool) -> Result<Decimal, sqlx::Error> {
     Ok(total.unwrap_or(Decimal::ZERO))
 }
 
-/// Longest-prefix rate lookup, freshness-checked. `None` refuses the call (R5).
-pub async fn lookup_rate(
+/// Why a destination could not be priced, for logs and admin diagnostics.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RateOutcome {
+    Found,
+    /// Priced from a row older than the fresh window, with the safety margin applied.
+    Stale,
+    /// No row matches the destination prefix at all.
+    NoRow,
+    /// A row exists but is older than even the stale window.
+    Expired,
+}
+
+/// Result of one rate lookup, with enough detail to explain a refusal.
+#[derive(Debug, Clone)]
+pub struct RateLookup {
+    pub rate: Option<Rate>,
+    pub outcome: RateOutcome,
+    /// Matched destination prefix and its age, set whenever a row matched.
+    pub matched_prefix: Option<String>,
+    pub age_secs: Option<i64>,
+}
+
+/// Longest-prefix rate lookup with origination preference and a stale window.
+/// `None` rate refuses the call (R5). Logs the quote key so a refusal is explainable.
+pub async fn lookup_rate_detailed(
     pool: &Pool,
     provider: &str,
     dest: &E164,
-    max_age_secs: i64,
-) -> Result<Option<Rate>, sqlx::Error> {
-    let row: Option<(String, Decimal, String, chrono::DateTime<Utc>)> = sqlx::query_as(
-        "SELECT prefix, cost_per_minute, description, fetched_at
-         FROM voip_rates
-         WHERE provider = $1 AND $2 LIKE prefix || '%'
-         ORDER BY length(prefix) DESC
-         LIMIT 1",
+    origin_digits: Option<&str>,
+    cfg: &VoipConfig,
+) -> Result<RateLookup, sqlx::Error> {
+    let rows: Vec<(String, String, Decimal, String, chrono::DateTime<Utc>)> = sqlx::query_as(
+        "WITH best AS (
+             SELECT max(length(prefix)) AS len FROM voip_rates
+             WHERE provider = $1 AND $2 LIKE prefix || '%'
+         )
+         SELECT r.prefix, r.origination, r.cost_per_minute, r.description, r.fetched_at
+         FROM voip_rates r, best
+         WHERE r.provider = $1 AND $2 LIKE r.prefix || '%' AND length(r.prefix) = best.len",
     )
     .bind(provider)
     .bind(dest.digits())
-    .fetch_optional(pool)
+    .fetch_all(pool)
     .await?;
 
-    Ok(
-        row.and_then(|(prefix, cost_per_minute, description, fetched_at)| {
-            // Stale is the same as missing. Deliberate: dialing on a price we are not sure of
-            // means discovering it on the invoice.
-            if Utc::now().signed_duration_since(fetched_at) > Duration::seconds(max_age_secs.max(1))
-            {
-                return None;
-            }
-            Some(Rate {
+    let now = Utc::now();
+    let candidates: Vec<Rate> = rows
+        .into_iter()
+        .map(
+            |(prefix, origination, cost_per_minute, description, fetched_at)| Rate {
                 prefix,
                 cost_per_minute,
                 description,
                 fetched_at,
-            })
-        }),
-    )
+                origination,
+                stale: false,
+            },
+        )
+        .collect();
+    let newest = candidates.iter().map(|r| r.fetched_at).max();
+    let matched_prefix = candidates.first().map(|r| r.prefix.clone());
+    let age_secs = newest.map(|t| now.signed_duration_since(t).num_seconds());
+    let had_rows = !candidates.is_empty();
+
+    let freshness = pricing::RateFreshness {
+        fresh_max: Duration::seconds(cfg.rate_max_age_secs.max(1)),
+        stale_max: Duration::seconds(cfg.rate_stale_max_age_secs.max(cfg.rate_max_age_secs).max(1)),
+        margin: pricing::usd_from_config(cfg.rate_stale_margin.max(0.0)),
+    };
+    let rate = pricing::pick_rate(candidates, origin_digits, now, freshness).ok();
+    let outcome = match (&rate, had_rows) {
+        (Some(r), _) if r.stale => RateOutcome::Stale,
+        (Some(_), _) => RateOutcome::Found,
+        (None, true) => RateOutcome::Expired,
+        (None, false) => RateOutcome::NoRow,
+    };
+    tracing::info!(
+        provider,
+        destination_prefix = ?matched_prefix,
+        origination = ?rate.as_ref().map(|r| r.origination.as_str()),
+        origin_known = origin_digits.is_some(),
+        age_secs = ?age_secs,
+        outcome = ?outcome,
+        "voip rate quote key"
+    );
+    Ok(RateLookup {
+        rate,
+        outcome,
+        matched_prefix,
+        age_secs,
+    })
+}
+
+/// Convenience wrapper used where only the price matters.
+pub async fn lookup_rate(
+    pool: &Pool,
+    provider: &str,
+    dest: &E164,
+    origin_digits: Option<&str>,
+    cfg: &VoipConfig,
+) -> Result<Option<Rate>, sqlx::Error> {
+    Ok(lookup_rate_detailed(pool, provider, dest, origin_digits, cfg)
+        .await?
+        .rate)
 }
 
 /// Whether a recorded, in-country, unexpired route validation covers this destination.
@@ -408,13 +477,14 @@ pub async fn load_world(
     org_id: Uuid,
     user_id: Uuid,
     dest: &E164,
+    origin_digits: Option<&str>,
 ) -> Result<DialWorld, sqlx::Error> {
     let (live_user, live_org, live_global) = live_counts(pool, org_id, user_id).await?;
     let org = load_org_settings(pool, org_id).await?;
     Ok(DialWorld {
         org,
         global: global_policy(cfg),
-        rate: lookup_rate(pool, &cfg.provider, dest, cfg.rate_max_age_secs).await?,
+        rate: lookup_rate(pool, &cfg.provider, dest, origin_digits, cfg).await?,
         route_validated: route_validated(pool, &cfg.provider, dest).await?,
         live_user,
         live_org,
@@ -539,8 +609,8 @@ pub async fn reprice_after_fallback(
     requested_engine_id: &str,
     fallback_engine: &EngineMetadata,
 ) -> Option<FallbackReprice> {
-    let row: (String, String, Option<Decimal>) = sqlx::query_as(
-        "SELECT recipient_e164, recording_status, quoted_price_per_min
+    let row: (String, String, Option<Decimal>, Option<String>) = sqlx::query_as(
+        "SELECT recipient_e164, recording_status, quoted_price_per_min, caller_e164
          FROM voip_calls WHERE id = $1",
     )
     .bind(call_id)
@@ -548,11 +618,12 @@ pub async fn reprice_after_fallback(
     .await
     .ok()
     .flatten()?;
-    let (recipient_e164, recording_status, old_price) = row;
+    let (recipient_e164, recording_status, old_price, caller_e164) = row;
+    let origin: Option<String> = caller_e164.map(|c| c.chars().filter(char::is_ascii_digit).collect());
     let old_price = old_price.unwrap_or(Decimal::ZERO);
 
     let dest = E164::parse(&recipient_e164).ok()?;
-    let rate = lookup_rate(pool, &cfg.provider, &dest, cfg.rate_max_age_secs)
+    let rate = lookup_rate(pool, &cfg.provider, &dest, origin.as_deref(), cfg)
         .await
         .ok()
         .flatten()?;
@@ -977,6 +1048,8 @@ mod tests {
             cost_per_minute: cost.parse().unwrap(),
             description: "China".into(),
             fetched_at: Utc::now(),
+            origination: String::new(),
+            stale: false,
         }
     }
 
@@ -1045,7 +1118,7 @@ mod tests {
         sqlx::query(
             "INSERT INTO voip_rates (provider, prefix, description, cost_per_minute, fetched_at)
              VALUES ('mock', '86', 'China', 0.0100, now())
-             ON CONFLICT (provider, prefix) DO UPDATE
+             ON CONFLICT (provider, prefix, origination) DO UPDATE
                  SET description = EXCLUDED.description,
                      cost_per_minute = EXCLUDED.cost_per_minute,
                      fetched_at = now()",
@@ -1401,6 +1474,113 @@ mod tests {
                 "VOIP_MIN_GROSS_MARGIN / VOIP_COST_SAFETY_BUFFER"
             ))
         );
+    }
+
+    fn e164(raw: &str) -> E164 {
+        E164::parse(raw).expect("test number")
+    }
+
+    /// Seed Spain's deck for one provider: `34` (cheap, shorter) plus three `346` rows.
+    async fn seed_spain(pool: &Pool, provider: &str, age_days: i64) {
+        sqlx::query("DELETE FROM voip_rates WHERE provider = $1")
+            .bind(provider)
+            .execute(pool)
+            .await
+            .unwrap();
+        for (prefix, origination, cost) in [
+            ("34", "", "0.0100"),
+            ("346", "", "0.0233"),
+            ("346", "31,32,39", "0.0211"),
+            ("346", "34", "0.0240"),
+        ] {
+            sqlx::query(
+                "INSERT INTO voip_rates
+                    (provider, prefix, origination, description, cost_per_minute, fetched_at)
+                 VALUES ($1, $2, $3, 'Spain', $4::numeric, now() - make_interval(days => $5))",
+            )
+            .bind(provider)
+            .bind(prefix)
+            .bind(origination)
+            .bind(cost)
+            .bind(age_days as i32)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn spain_mobile_outbound_is_priced_from_the_346_row_for_the_callers_origin() {
+        let Some(url) = crate::db::test_database_url() else {
+            eprintln!("skipping — no DATABASE_URL");
+            return;
+        };
+        let pool = crate::db::connect(&url).await.unwrap();
+        crate::db::migrate(&pool).await.unwrap();
+        seed_spain(&pool, "mock-es-fresh", 1).await;
+        let mut c = cfg();
+        c.provider = "mock-es-fresh".into();
+        c.rate_max_age_secs = 30 * 86_400;
+        c.rate_stale_max_age_secs = 180 * 86_400;
+        let dest = e164("+34612345678");
+
+        // Spanish caller (+34 828…): local-origination row.
+        let local = lookup_rate_detailed(&pool, &c.provider, &dest, Some("34828123456"), &c)
+            .await
+            .unwrap();
+        assert_eq!(local.outcome, RateOutcome::Found);
+        assert_eq!(local.matched_prefix.as_deref(), Some("346"));
+        assert_eq!(local.rate.unwrap().cost_per_minute, "0.0240".parse().unwrap());
+
+        // Italian caller → the EEA group; unknown caller → global; never the 34 row.
+        let it = lookup_rate(&pool, &c.provider, &dest, Some("390212345678"), &c)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(it.cost_per_minute, "0.0211".parse().unwrap());
+        let unknown = lookup_rate(&pool, &c.provider, &dest, None, &c)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unknown.cost_per_minute, "0.0233".parse().unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_old_deck_prices_with_the_margin_until_the_stale_window_closes() {
+        let Some(url) = crate::db::test_database_url() else {
+            eprintln!("skipping — no DATABASE_URL");
+            return;
+        };
+        let pool = crate::db::connect(&url).await.unwrap();
+        crate::db::migrate(&pool).await.unwrap();
+        let mut c = cfg();
+        c.provider = "mock-es-old".into();
+        c.rate_max_age_secs = 30 * 86_400;
+        c.rate_stale_max_age_secs = 180 * 86_400;
+        c.rate_stale_margin = 0.25;
+        let dest = e164("+34612345678");
+
+        // 90 days old, as the production deck was on 21 Dec: priced +25%, flagged stale.
+        seed_spain(&pool, &c.provider, 90).await;
+        let stale = lookup_rate_detailed(&pool, &c.provider, &dest, None, &c)
+            .await
+            .unwrap();
+        assert_eq!(stale.outcome, RateOutcome::Stale);
+        assert_eq!(stale.rate.unwrap().cost_per_minute, "0.029125".parse().unwrap());
+
+        // Past the stale window the call is refused, and says why.
+        seed_spain(&pool, &c.provider, 200).await;
+        let expired = lookup_rate_detailed(&pool, &c.provider, &dest, None, &c)
+            .await
+            .unwrap();
+        assert_eq!(expired.outcome, RateOutcome::Expired);
+        assert!(expired.rate.is_none());
+
+        // And a destination with no row at all is distinguishable from an expired one.
+        let none = lookup_rate_detailed(&pool, &c.provider, &e164("+81312345678"), None, &c)
+            .await
+            .unwrap();
+        assert_eq!(none.outcome, RateOutcome::NoRow);
     }
 
     #[test]
