@@ -224,6 +224,24 @@ pub async fn buy(
         .customer_price(offer.setup_cost)
         .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "voip_misconfigured"))?;
 
+    // Can they pay for it at all? Asked BEFORE the carrier, because the carrier's setup
+    // fee is ours to eat once it has sold a number: an organisation with no credits could
+    // otherwise buy-and-release in a loop and cost us a setup fee every time. The charge
+    // below stays authoritative (a race between this read and it still ends in a release);
+    // this read only keeps the common case away from the carrier.
+    let setup_charge = credits_ceil(customer_setup);
+    if setup_charge > 0 {
+        let balance: i32 =
+            sqlx::query_scalar("SELECT credits_balance FROM organizations WHERE id = $1")
+                .bind(org_id)
+                .fetch_one(pool)
+                .await
+                .map_err(db_err)?;
+        if i64::from(balance) < i64::from(setup_charge) {
+            return Err(refuse(StatusCode::PAYMENT_REQUIRED, "insufficient_credits"));
+        }
+    }
+
     // The carrier FIRST, the charge second. A number that was never bought must never be
     // charged for, and the reverse ordering — charge, then discover the carrier refused —
     // leaves a customer paying for nothing and us writing an apology.
@@ -238,7 +256,7 @@ pub async fn buy(
     let mut tx = pool.begin().await.map_err(db_err)?;
     // The setup fee, charged once. The monthly one starts at the first renewal, so a
     // customer is never billed twice for the month they bought in.
-    let charge = credits_ceil(customer_setup);
+    let charge = setup_charge;
     if charge > 0 {
         match deduct_org_credits_tx(
             &mut tx,

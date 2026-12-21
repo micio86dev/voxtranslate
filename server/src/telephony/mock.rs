@@ -82,6 +82,9 @@ struct MockState {
     /// Keyed by OUR key rather than by the number, because that is the property under
     /// test: the same key must buy once (spec 0115 R2).
     sold: HashMap<String, PurchasedNumber>,
+    /// Every `purchase_number` call that reached the carrier, repeats and refusals
+    /// included — the number of times we asked, not the number of numbers that exist.
+    purchase_attempts: usize,
     purchase_error: Option<ProviderError>,
     verifications: HashMap<String, VerificationState>,
     seq: u64,
@@ -133,6 +136,12 @@ impl Default for MockTelephonyProvider {
 impl MockTelephonyProvider {
     /// Make the next purchase fail at the carrier, so a test can prove nothing is charged
     /// for a number that was never bought.
+    /// How many times a purchase reached the carrier. A test that says "the carrier was
+    /// never touched" needs a count it can read, not an absence it has to infer.
+    pub fn purchases(&self) -> usize {
+        self.lock().purchase_attempts
+    }
+
     pub fn fail_next_purchase(&self, error: ProviderError) {
         self.lock().purchase_error = Some(error);
     }
@@ -618,6 +627,7 @@ impl TelephonyProvider for MockTelephonyProvider {
         req: PurchaseRequest,
     ) -> Result<PurchasedNumber, ProviderError> {
         let mut st = self.lock();
+        st.purchase_attempts += 1;
         if let Some(e) = st.purchase_error.take() {
             return Err(e);
         }
