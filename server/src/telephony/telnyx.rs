@@ -1080,6 +1080,7 @@ fn normalise(body: &[u8]) -> Result<ProviderEvent, WebhookError> {
         },
         "streaming.started" => ProviderEventKind::MediaStarted,
         "streaming.stopped" | "streaming.failed" => ProviderEventKind::MediaStopped,
+        "call.recording.error" => ProviderEventKind::RecordingFailed,
         "call.recording.saved" => ProviderEventKind::RecordingSaved {
             url: first_recording_url(&env.data.payload),
             recording_id: env

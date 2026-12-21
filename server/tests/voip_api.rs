@@ -701,6 +701,106 @@ async fn the_recording_route_hands_back_a_fresh_short_lived_url() {
 }
 
 #[tokio::test]
+async fn an_admin_can_delete_a_recording_and_it_is_gone_at_the_provider_and_on_the_call() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    let call = make_call(&srv, org, owner).await;
+    sqlx::query(
+        "UPDATE voip_calls SET recording_status = 'saved', provider_recording_id = 'rec_del'
+         WHERE id = $1",
+    )
+    .bind(call)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+
+    let url = format!(
+        "{}/api/business/organizations/{org}/voip/calls/{call}/recording",
+        base(&srv)
+    );
+    let res = client()
+        .delete(&url)
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    assert!(srv.provider.clone().unwrap().recording_deleted("rec_del"));
+
+    let (st, handle): (String, Option<String>) = sqlx::query_as(
+        "SELECT recording_status, provider_recording_id FROM voip_calls WHERE id = $1",
+    )
+    .bind(call)
+    .fetch_one(&srv.pool)
+    .await
+    .unwrap();
+    assert_eq!(st, "deleted");
+    assert_eq!(handle, None);
+
+    // Gone is gone: a second delete and a playback both say there is nothing.
+    let again = client()
+        .delete(&url)
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(again.status(), StatusCode::NOT_FOUND);
+    let play = client().get(&url).bearer_auth(&jwt).send().await.unwrap();
+    assert_eq!(play.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn deleting_a_recording_is_refused_across_orgs_and_for_plain_members() {
+    let srv = srv!();
+    let (owner, _jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    let call = make_call(&srv, org, owner).await;
+    sqlx::query(
+        "UPDATE voip_calls SET recording_status = 'saved', provider_recording_id = 'rec_keep'
+         WHERE id = $1",
+    )
+    .bind(call)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+
+    // Another org's admin cannot reach it.
+    let (other, other_jwt) = user(&srv).await;
+    let other_org = make_org(&srv, other, "owner").await;
+    let res = client()
+        .delete(format!(
+            "{}/api/business/organizations/{other_org}/voip/calls/{call}/recording",
+            base(&srv)
+        ))
+        .bearer_auth(&other_jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+    // Someone with no role in the org gets nothing either.
+    let res = client()
+        .delete(format!(
+            "{}/api/business/organizations/{org}/voip/calls/{call}/recording",
+            base(&srv)
+        ))
+        .bearer_auth(&other_jwt)
+        .send()
+        .await
+        .unwrap();
+    assert!(res.status() == StatusCode::NOT_FOUND || res.status() == StatusCode::FORBIDDEN);
+
+    assert!(!srv.provider.clone().unwrap().recording_deleted("rec_keep"));
+    let st: String = sqlx::query_scalar("SELECT recording_status FROM voip_calls WHERE id = $1")
+        .bind(call)
+        .fetch_one(&srv.pool)
+        .await
+        .unwrap();
+    assert_eq!(st, "saved");
+}
+
+#[tokio::test]
 async fn the_recording_route_refuses_with_a_stable_code_when_nothing_is_saved() {
     let srv = srv!();
     let (owner, jwt) = user(&srv).await;
@@ -1690,9 +1790,23 @@ async fn the_call_detail_carries_what_was_quoted_held_and_presented() {
         .as_array()
         .is_some_and(|a| !a.is_empty()));
     // Fields that have no value yet are present and null, never absent.
-    for k in ["hangup_cause", "sip_code", "answered_at", "consent_method"] {
+    for k in [
+        "hangup_cause",
+        "sip_code",
+        "answered_at",
+        "consent_method",
+        "recording_reason",
+        "transcription_reason",
+        "ai_analysis_reason",
+        "ai_analysis_error",
+        "recording_error",
+    ] {
         assert!(d.get(k).is_some(), "{k} must be in the payload");
     }
+    // The dial body ticked nothing, so each capture explains itself instead of vanishing.
+    assert_eq!(d["recording_reason"], "not_requested");
+    assert_eq!(d["transcription_reason"], "not_requested");
+    assert_eq!(d["ai_analysis_reason"], "not_requested");
     // And the internal money still never leaks.
     for k in [
         "actual_provider_cost_usd",
