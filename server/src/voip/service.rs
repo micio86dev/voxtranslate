@@ -363,7 +363,11 @@ pub async fn lookup_rate_detailed(
 
     let freshness = pricing::RateFreshness {
         fresh_max: Duration::seconds(cfg.rate_max_age_secs.max(1)),
-        stale_max: Duration::seconds(cfg.rate_stale_max_age_secs.max(cfg.rate_max_age_secs).max(1)),
+        stale_max: Duration::seconds(
+            cfg.rate_stale_max_age_secs
+                .max(cfg.rate_max_age_secs)
+                .max(1),
+        ),
         margin: pricing::usd_from_config(cfg.rate_stale_margin.max(0.0)),
     };
     let rate = pricing::pick_rate(candidates, origin_digits, now, freshness).ok();
@@ -398,9 +402,11 @@ pub async fn lookup_rate(
     origin_digits: Option<&str>,
     cfg: &VoipConfig,
 ) -> Result<Option<Rate>, sqlx::Error> {
-    Ok(lookup_rate_detailed(pool, provider, dest, origin_digits, cfg)
-        .await?
-        .rate)
+    Ok(
+        lookup_rate_detailed(pool, provider, dest, origin_digits, cfg)
+            .await?
+            .rate,
+    )
 }
 
 /// Whether a recorded, in-country, unexpired route validation covers this destination.
@@ -644,7 +650,8 @@ pub async fn reprice_after_fallback(
     .ok()
     .flatten()?;
     let (recipient_e164, recording_status, old_price, caller_e164) = row;
-    let origin: Option<String> = caller_e164.map(|c| c.chars().filter(char::is_ascii_digit).collect());
+    let origin: Option<String> =
+        caller_e164.map(|c| c.chars().filter(char::is_ascii_digit).collect());
     let old_price = old_price.unwrap_or(Decimal::ZERO);
 
     let dest = E164::parse(&recipient_e164).ok()?;
@@ -956,10 +963,12 @@ pub fn refusal_detail(
     provider_eu_telephony: bool,
 ) -> Option<&'static str> {
     match err {
-        VoipError::Refused(FailureReason::RateUnavailable) => Some(match world.rate_detail.outcome {
-            RateOutcome::Expired => "rate_expired",
-            _ => "rate_missing",
-        }),
+        VoipError::Refused(FailureReason::RateUnavailable) => {
+            Some(match world.rate_detail.outcome {
+                RateOutcome::Expired => "rate_expired",
+                _ => "rate_missing",
+            })
+        }
         VoipError::Refused(FailureReason::DestinationNotAllowed) => {
             let ctx = dial_context(
                 dest,
@@ -1587,7 +1596,10 @@ mod tests {
             .unwrap();
         assert_eq!(local.outcome, RateOutcome::Found);
         assert_eq!(local.matched_prefix.as_deref(), Some("346"));
-        assert_eq!(local.rate.unwrap().cost_per_minute, "0.0240".parse().unwrap());
+        assert_eq!(
+            local.rate.unwrap().cost_per_minute,
+            "0.0240".parse().unwrap()
+        );
 
         // Italian caller → the EEA group; unknown caller → global; never the 34 row.
         let it = lookup_rate(&pool, &c.provider, &dest, Some("390212345678"), &c)
@@ -1623,7 +1635,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stale.outcome, RateOutcome::Stale);
-        assert_eq!(stale.rate.unwrap().cost_per_minute, "0.029125".parse().unwrap());
+        assert_eq!(
+            stale.rate.unwrap().cost_per_minute,
+            "0.029125".parse().unwrap()
+        );
 
         // Past the stale window the call is refused, and says why.
         seed_spain(&pool, &c.provider, 200).await;

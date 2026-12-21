@@ -417,8 +417,8 @@ pub fn pick_rate(
     }
     if age > freshness.fresh_max {
         rate.stale = true;
-        rate.cost_per_minute = (rate.cost_per_minute * (Decimal::ONE + freshness.margin))
-            .round_dp(MONEY_DP);
+        rate.cost_per_minute =
+            (rate.cost_per_minute * (Decimal::ONE + freshness.margin)).round_dp(MONEY_DP);
     }
     Ok(rate)
 }

@@ -793,7 +793,10 @@ async fn a_released_number_is_not_listed_unless_asked_for() {
         }
     };
     let default = list("").await;
-    assert!(default.contains(&live) && !default.contains(&gone), "{default:?}");
+    assert!(
+        default.contains(&live) && !default.contains(&gone),
+        "{default:?}"
+    );
     let all = list("?include_released=true").await;
     assert!(all.contains(&live) && all.contains(&gone), "{all:?}");
 }
@@ -1278,7 +1281,10 @@ async fn diagnostics_explain_a_missing_price_and_never_place_a_call() {
     assert_eq!(body["country"], json!("ZW"));
     assert_eq!(body["rate"]["outcome"], json!("NoRow"));
     assert!(body["balance_credits"].is_i64(), "{body}");
-    assert!(body["permission"]["subscription_active"].is_boolean(), "{body}");
+    assert!(
+        body["permission"]["subscription_active"].is_boolean(),
+        "{body}"
+    );
     // The number itself is masked, as in `quote`.
     assert!(!body["destination"].as_str().unwrap().contains("771234567"));
 }
