@@ -206,9 +206,13 @@ pub struct ImportedRate {
 }
 
 /// Digit groups of a cell that may hold a list (`"31, 32, +33"`), in order, deduplicated.
+///
+/// Only `,` and `;` separate prefixes. Whitespace does NOT: a prefix formatted for humans
+/// (`"+1 264"`, `"+44 20"`) is one prefix, and splitting it would invent a stray `1` or
+/// `44` row that prices every NANP or UK destination at the wrong rate, with no error.
 fn digit_groups(cell: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for part in cell.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+    for part in cell.split([',', ';']) {
         let d: String = part.chars().filter(|c| c.is_ascii_digit()).collect();
         if !d.is_empty() && !out.contains(&d) {
             out.push(d);
@@ -647,6 +651,24 @@ mod tests {
         assert_eq!(by["31,32,39"], "0.0211".parse::<Decimal>().unwrap());
         assert_eq!(by["34"], "0.0240".parse::<Decimal>().unwrap());
         assert!(r.iter().all(|x| x.prefix == "346"));
+    }
+
+    #[test]
+    fn a_prefix_formatted_with_a_space_stays_one_prefix() {
+        // "+1 264" is Anguilla, not "1" plus "264": a stray "1" row would price every NANP
+        // destination at Anguilla's rate.
+        let csv = "Destination Prefixes,Rate\n\"+1 264\",0.20\n\"+44 20\",0.02\n";
+        let r = parse(csv).unwrap();
+        let prefixes: Vec<&str> = r.iter().map(|x| x.prefix.as_str()).collect();
+        assert_eq!(prefixes, vec!["1264", "4420"]);
+    }
+
+    #[test]
+    fn spaces_inside_one_list_item_do_not_split_it_but_commas_still_do() {
+        let csv = "Destination Prefixes,Rate\n\"+1 264, +44 20\",0.20\n";
+        let r = parse(csv).unwrap();
+        let prefixes: Vec<&str> = r.iter().map(|x| x.prefix.as_str()).collect();
+        assert_eq!(prefixes, vec!["1264", "4420"]);
     }
 
     #[test]
