@@ -106,6 +106,14 @@ Next step: add P2P video calling (WebRTC mesh, max 4) + auto-translated text cha
 
 Project-wide rule — applies to this repo and every submodule (`dashboard/`, `website/`, …):
 
+- **Never work directly on `main` or `develop`** — no edits, no commits, not even a
+  one-line fix, a lockfile bump, a docs tweak or a rules change. Before touching a file,
+  run `git branch --show-current`; if it says `main` or `develop`, create the branch
+  first (`feature/<name>`, `release/<X.Y.Z>` or `hotfix/<name>`). `main` and `develop`
+  only ever move by a `--no-ff` merge of one of those branches, and every branch is
+  deleted locally and on the remote right after its merge. This holds for every
+  submodule too, and for exploratory changes (a trial `cargo update` included): branch
+  first, discard the branch if the trial is dropped.
 - `feature/<name>` off `develop`; `release/<X.Y.Z>` (three-number version); `hotfix/<name>` off `main`.
 - `develop` → **staging** deploy; `main` → **production** deploy (on release/hotfix close).
   BOTH deploy from CI (`deploy-staging` / `deploy-server`), each running `railway up`
