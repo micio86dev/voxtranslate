@@ -68,7 +68,7 @@ import type { ChatManager, ChatPayload } from './chat';
 import { CHAT_MAX_HEIGHT, counterLabel, counterState, insertAt, recTimeLabel, resizeBox } from './chat-input';
 import { recordVoiceSample } from './voice-sample';
 import { checkUploadFile, cloneVoice, fetchAiPricing, fetchEnhancedSession, fileUploadEnabled, generateAiQuiz, saveQuizHistory, sendInvites, UPLOAD_ACCEPT, UPLOAD_MAX_BYTES, uploadChatFile } from './api';
-import { buildInviteLink, MAX_INVITE_EMAILS, parseRoomParam, validateInviteEmails } from './invite';
+import { buildInviteLink, MAX_INVITE_EMAILS, parsePhoneAttach, parseRoomParam, validateInviteEmails } from './invite';
 import {
   acceptFriend,
   type Friend,
@@ -1602,6 +1602,10 @@ function randomRoom(): string {
 // enterHome), so they just confirm name + camera and join — no extra home-screen tap.
 // Otherwise start from a fresh random room.
 let pendingInviteRoom = parseRoomParam(location.search);
+// A link from the business dashboard to a call its operator already placed. Handled before
+// any room link: it needs no name, no camera and no guest terms, because the person
+// clicking is the signed-in member who dialled the call.
+let pendingPhoneAttach = parsePhoneAttach(location.search);
 // `?public=1` (spec: Talk to the World): /world's "Start a public conversation" CTA
 // reuses the home create flow rather than shipping a second one. Read at load,
 // consumed once in enterHome.
@@ -2203,6 +2207,43 @@ async function placePhoneCall(orgId: string, request: VoipDialRequest): Promise<
       await enterPhoneCall(orgId, outcome.call, request);
       return;
   }
+}
+
+/**
+ * Join a call the operator already placed from the dashboard: microphone only, no device
+ * preview, no guest terms, no name prompt. The call is read back from the server (which
+ * only answers a member of the org, and only hands out the room while the call is live),
+ * so the link itself carries no room and cannot be pointed at someone else's.
+ */
+async function attachPhoneCall(orgId: string, callId: string): Promise<void> {
+  const res = await getVoipCall(orgId, callId);
+  const call = res.ok ? res.data : null;
+  if (!call || !call.room) {
+    // Over, or not theirs. Say which, once, and leave them on the home screen.
+    toast(t('phoneReasonGeneric'));
+    return;
+  }
+  try {
+    await acquireMicOnly();
+  } catch {
+    toast(t('phoneMicRequired'));
+    return;
+  }
+  const created: VoipCallCreated = {
+    call_id: call.id,
+    session_id: call.session_id,
+    room: call.room,
+    status: call.status,
+    reserved_credits: 0,
+    price_per_minute: '0',
+  };
+  phoneDisplayLabel = call.recipient_e164;
+  await enterPhoneCall(orgId, created, {
+    destination: call.recipient_e164,
+    source_language: call.source_language,
+    target_language: call.target_language,
+    engine_id: call.engine_id,
+  });
 }
 
 /** R4: reuses `startCall()` unchanged, bypassing every prejoin-only step (device
@@ -5395,6 +5436,18 @@ function enterHome(): void {
   // arriving with `from=world` is sent to the sign-in gate instead. The server is the
   // enforcement (it refuses the join with `login_required`); this only saves the guest a
   // pointless trip through the camera preview.
+  if (pendingPhoneAttach) {
+    if (billing && !auth.isLoggedIn()) {
+      // Not consumed: signing in re-enters `enterHome()` in this same document, which
+      // carries the operator on into their call.
+      openSigninGate();
+    } else {
+      const attach = pendingPhoneAttach;
+      pendingPhoneAttach = null;
+      void attachPhoneCall(attach.orgId, attach.callId);
+    }
+    return;
+  }
   if (pendingInviteRoom) {
     if (pendingInviteFromWorld && billing && !auth.isLoggedIn()) {
       // Deliberately NOT consumed: signing in calls `enterHome()` again in the same

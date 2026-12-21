@@ -1021,6 +1021,16 @@ pub trait TelephonyProvider: Send + Sync {
         self.gather(leg, cfg).await
     }
 
+    /// Send DTMF tones on a connected leg — the operator's keypad, for the menus and
+    /// extensions a person reached by telephone still asks for ("press 2 for…").
+    /// `Unsupported` for a provider that cannot, so the route can say so instead of
+    /// pretending the digits went out.
+    async fn send_dtmf(&self, _leg: &LegId, _digits: &str) -> Result<(), ProviderError> {
+        Err(ProviderError::Unsupported {
+            operation: "send DTMF tones",
+        })
+    }
+
     /// Stop whatever is being played into the leg. Idempotent: nothing playing is `Ok`.
     ///
     /// Called the moment a consent key arrives, as a belt to the combined command's braces.

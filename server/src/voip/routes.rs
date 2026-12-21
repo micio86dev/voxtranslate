@@ -60,6 +60,10 @@ pub fn routes() -> Router<AppState> {
             post(hangup),
         )
         .route(
+            "/api/business/organizations/{org_id}/voip/calls/{call_id}/dtmf",
+            post(send_dtmf),
+        )
+        .route(
             "/api/business/organizations/{org_id}/voip/calls/{call_id}/video-invite",
             post(video_invite),
         )
@@ -412,6 +416,16 @@ pub async fn quote(
         .await?;
     }
 
+    let presented_caller: Option<String> = resolve_caller_id(
+        pool,
+        org_id,
+        body.caller_id.as_deref(),
+        provider.metadata().default_caller_id.as_deref(),
+    )
+    .await
+    .ok()
+    .map(|e| e.as_str().to_string());
+
     let disclosure = consent::plan(
         world.org.consent_policy,
         intent,
@@ -440,6 +454,11 @@ pub async fn quote(
         "transcription": intent.transcription,
         // Per capture, why it is NOT on for this quote (null = it is). The dialer greys the
         // option and says why instead of letting a ticked box silently do nothing.
+        // The number the recipient's phone will show, resolved by the same rule the dial
+        // uses. Soft: a quote still prices a call whose caller id is unresolved (that is a
+        // setup state the dial refuses), it just has nothing to show. The org's own number,
+        // so nothing private.
+        "caller_id_presented": presented_caller,
         "capture_blocked": {
             "recording": reasons.recording,
             "transcription": reasons.transcription,
@@ -1445,6 +1464,75 @@ pub async fn hangup(
     // The authoritative state change comes from the hangup webhook. Marking it here would
     // race the provider and could settle a call that is still connected.
     Ok(Json(json!({ "requested": true })).into_response())
+}
+
+#[derive(Deserialize)]
+pub struct DtmfBody {
+    digits: String,
+}
+
+/// `POST …/voip/calls/{id}/dtmf` — the operator's keypad.
+///
+/// Only the call's own member (or an admin), only while the far party is connected, and only
+/// the characters a keypad has (`0-9 * # A-D`, plus `w` for a half-second pause) — never a
+/// free-form string handed to the carrier. Capped at 32 so one request cannot hold a line.
+pub async fn send_dtmf(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((org_id, call_id)): Path<(Uuid, Uuid)>,
+    Json(body): Json<DtmfBody>,
+) -> Result<Response, Response> {
+    let pool = require_pool(&state)?;
+    let role = require_role(pool, org_id, user.user_id, MEMBER).await?;
+    let is_admin = matches!(role.as_str(), "admin" | "owner");
+    let provider = provider(&state)?;
+
+    let digits = body.digits.trim().to_string();
+    if digits.is_empty()
+        || digits.len() > 32
+        || !digits
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '*' | '#' | 'A'..='D' | 'w'))
+    {
+        return Err(refuse(StatusCode::BAD_REQUEST, "bad_dtmf"));
+    }
+
+    let row: Option<(String, Vec<String>)> = sqlx::query_as(
+        "SELECT status, provider_leg_ids FROM voip_calls
+         WHERE id = $1 AND org_id = $2 AND ($3 OR user_id = $4)",
+    )
+    .bind(call_id)
+    .bind(org_id)
+    .bind(is_admin)
+    .bind(user.user_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(db_err)?;
+    let Some((status, legs)) = row else {
+        return Err(not_found("call not found"));
+    };
+    if !matches!(status.as_str(), "answered" | "bridged") {
+        return Err(refuse(StatusCode::CONFLICT, "call_not_connected"));
+    }
+
+    for leg in legs {
+        match provider
+            .send_dtmf(&crate::telephony::LegId::new(leg), &digits)
+            .await
+        {
+            Ok(()) => {}
+            Err(crate::telephony::ProviderError::Unsupported { .. }) => {
+                return Err(refuse(StatusCode::NOT_IMPLEMENTED, "dtmf_unsupported"));
+            }
+            Err(e) => {
+                tracing::error!(%call_id, error = %e, "sending DTMF failed");
+                return Err(refuse(StatusCode::BAD_GATEWAY, "dtmf_failed"));
+            }
+        }
+    }
+    // The digits are not logged: they can be a PIN.
+    tracing::info!(%call_id, count = digits.len(), "operator sent DTMF");
+    Ok(Json(json!({ "sent": true })).into_response())
 }
 
 /// `GET …/voip/settings` (member) and `PUT` (admin).

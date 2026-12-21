@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildInviteLink,
+  buildPhoneAttachLink,
   MAX_INVITE_EMAILS,
   parseInviteEmails,
+  parsePhoneAttach,
   parseRoomParam,
   validateInviteEmails,
 } from './invite';
@@ -66,5 +68,23 @@ describe('validateInviteEmails', () => {
   });
   it('caps mirror the server', () => {
     expect(MAX_INVITE_EMAILS).toBe(5);
+  });
+});
+
+describe('parsePhoneAttach', () => {
+  const O = '2b489d19-92c1-4f31-92cf-a84c920ef07c';
+  const C = '70e0f9c3-c64f-45e4-aa2a-b5c9397a6f34';
+  it('reads a well-formed org + call pair', () => {
+    expect(parsePhoneAttach(`?phone_org=${O}&phone_call=${C}`)).toEqual({ orgId: O, callId: C });
+  });
+  it('ignores a malformed or partial link', () => {
+    expect(parsePhoneAttach(`?phone_org=${O}`)).toBeNull();
+    expect(parsePhoneAttach(`?phone_org=x&phone_call=${C}`)).toBeNull();
+    expect(parsePhoneAttach('?room=abc')).toBeNull();
+  });
+  it('builds the link the dashboard hands out, without a room', () => {
+    const link = buildPhoneAttachLink('https://app.example/', O, C);
+    expect(link).toBe(`https://app.example/?phone_org=${O}&phone_call=${C}`);
+    expect(link).not.toContain('room=');
   });
 });
