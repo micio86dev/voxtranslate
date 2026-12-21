@@ -315,15 +315,18 @@ pub async fn quote(
         .await
         .map_err(db_err)?;
 
-    let engine_id = body
-        .engine_id
-        .or_else(|| world.org.default_engine_id.clone())
-        .unwrap_or_else(|| state.engines.default().metadata().id.clone());
-    // `resolve_for_phone`, not `resolve`: a client-direct engine (Cartesia/Enhanced) can
-    // never serve a phone leg — see its doc comment — and this quote must price the same
-    // engine `dial` will actually store and use, or the two would drift apart (2026-09-16
-    // incident).
-    let engine = state.engines.resolve_for_phone(Some(&engine_id));
+    // `for_phone`, not `resolve`: a client-direct engine (Cartesia/Enhanced) can never serve
+    // a phone leg, and the quote must price the engine `dial` will store and bill. An engine
+    // the caller NAMED is used as named or refused — never swapped (2026-12-21: "Enhanced"
+    // was quoted, stored and billed as Standard).
+    let chosen = state
+        .engines
+        .for_phone(
+            body.engine_id.as_deref(),
+            world.org.default_engine_id.as_deref(),
+        )
+        .map_err(|e| refuse(StatusCode::BAD_REQUEST, e.code()))?;
+    let engine = chosen.engine.clone();
 
     let opts = DialOptions {
         destination: body.destination.clone(),
@@ -426,6 +429,12 @@ pub async fn quote(
         "estimated_minutes": q.estimated_minutes,
         "balance_credits": balance,
         "engine_id": engine.metadata().id,
+        // Set when the organisation's stored default tier cannot serve a phone call and the
+        // deployment default is being quoted instead. The dialer says so.
+        "ignored_default_engine": chosen.ignored_default,
+        // Priced from a rate older than the fresh window (+safety margin). Shown, not hidden.
+        "rate_stale": world.rate_detail.outcome == service::RateOutcome::Stale,
+        "rate_age_days": world.rate_detail.age_secs.map(|s| s / 86_400),
         "recording": intent.recording,
         "transcription": intent.transcription,
         "consent_policy": world.org.consent_policy.as_str(),
@@ -436,8 +445,15 @@ pub async fn quote(
 
 #[derive(Debug, Deserialize)]
 pub struct DiagnosticsQuery {
-    /// The destination to explain, E.164.
+    /// The destination to explain, E.164. A `+` must be sent as `%2B` in a URL; a bare `+`
+    /// reaches the server as a space, and this endpoint accepts that too.
     to: String,
+    /// The tier to price. Absent = the organisation's default.
+    #[serde(default)]
+    engine_id: Option<String>,
+    /// The number to present as caller id. Absent = whatever a call would use.
+    #[serde(default)]
+    caller_id: Option<String>,
 }
 
 /// `GET …/voip/diagnostics?to=+34…` (admin+) — why would a call to this number be refused?
@@ -457,11 +473,19 @@ pub async fn diagnostics(
     let cfg = cfg(&state)?;
     let provider = provider(&state)?;
 
-    let dest = E164::parse(&q.to).map_err(|e| err_response(VoipError::BadNumber(e)))?;
+    // A `+` that was not percent-encoded arrives as a space (`+34…` → ` 34…`). Restoring it
+    // is safe — a destination never legitimately starts with a space — and it removes the
+    // most common reason this endpoint looked broken.
+    let raw_to = if q.to.starts_with(' ') {
+        format!("+{}", q.to.trim_start())
+    } else {
+        q.to.clone()
+    };
+    let dest = E164::parse(&raw_to).map_err(|e| err_response(VoipError::BadNumber(e)))?;
     let origin = origin_digits(
         pool,
         org_id,
-        None,
+        q.caller_id.as_deref(),
         provider.metadata().default_caller_id.as_deref(),
     )
     .await
@@ -473,6 +497,77 @@ pub async fn diagnostics(
         .await
         .map_err(db_err)?;
     let in_rollout = cfg.beta_org_ids.iter().any(|id| id == &org_id.to_string());
+
+    // What the dialer would quote for this destination and tier — through the SAME gate
+    // `quote` runs, so this panel and the dialer cannot disagree.
+    let (engine_json, quote_json) = match state.engines.for_phone(
+        q.engine_id.as_deref(),
+        world.org.default_engine_id.as_deref(),
+    ) {
+        Err(e) => (
+            json!({"requested": q.engine_id, "error": e.code()}),
+            serde_json::Value::Null,
+        ),
+        Ok(chosen) => {
+            let engine = chosen.engine.clone();
+            let opts = DialOptions {
+                destination: dest.as_str().to_string(),
+                source_language: String::new(),
+                target_language: String::new(),
+                engine_id: engine.metadata().id.clone(),
+                project_id: None,
+                caller_id: None,
+                record: false,
+                transcribe: false,
+                ai_analysis: false,
+                estimated_minutes: 10,
+                attempt_key: None,
+            };
+            let intent = service::capture_intent(cfg, &world.org, &opts);
+            let minutes = service::hold_minutes(opts.estimated_minutes, &world.org, cfg);
+            let quoted = service::check_and_quote(
+                cfg,
+                &world,
+                &dest,
+                engine.metadata(),
+                intent,
+                subscription_active,
+                in_rollout,
+                false,
+                provider.metadata().eu_telephony,
+                minutes,
+            );
+            let quote_json = match quoted {
+                Ok(qt) => json!({
+                    "ok": true,
+                    "price_per_minute": qt.price_per_minute,
+                    "provider_cost_per_minute": qt.cost.total(),
+                    "reserve_credits": qt.reserve_credits,
+                    "estimated_minutes": qt.estimated_minutes,
+                }),
+                Err(e) => json!({"ok": false, "refusal": format!("{e:?}")}),
+            };
+            (
+                json!({
+                    "id": engine.metadata().id,
+                    "ignored_default": chosen.ignored_default,
+                }),
+                quote_json,
+            )
+        }
+    };
+    // The number a call would present, or the reason none could be.
+    let caller = match resolve_caller_id(
+        pool,
+        org_id,
+        q.caller_id.as_deref(),
+        provider.metadata().default_caller_id.as_deref(),
+    )
+    .await
+    {
+        Ok(n) => json!({"resolved": n.masked(), "ok": true}),
+        Err(_) => json!({"resolved": null, "ok": false}),
+    };
 
     let ctx = service::dial_context(
         &dest,
@@ -519,6 +614,14 @@ pub async fn diagnostics(
         "destination": dest.masked(),
         "country": dest.region(),
         "number_type": number_type,
+        "provider": {
+            "id": provider.metadata().id,
+            "region": provider.metadata().region,
+            "eu_telephony": provider.metadata().eu_telephony,
+        },
+        "engine": engine_json,
+        "quote": quote_json,
+        "caller_id": caller,
         "permission": {
             "allowed": permission.is_ok(),
             "reason": permission.err().map(|r| r.as_str()),
@@ -608,16 +711,15 @@ pub async fn dial(
 
     check_project(pool, org_id, world.org.require_project, body.project_id).await?;
 
-    let engine_id = body
-        .engine_id
-        .clone()
-        .or_else(|| world.org.default_engine_id.clone())
-        .unwrap_or_else(|| state.engines.default().metadata().id.clone());
-    // `resolve_for_phone`, not `resolve` — see the comment in `quote` above. This is the
-    // engine written to `voip_calls.engine_id` and opened by `run_leg`, so it must never
-    // be a client-direct one (2026-09-16 incident: it was, and the call hung up on
-    // connect).
-    let engine = state.engines.resolve_for_phone(Some(&engine_id));
+    // Same rule as `quote`: used as named, or refused. See `EngineRegistry::for_phone`.
+    let chosen = state
+        .engines
+        .for_phone(
+            body.engine_id.as_deref(),
+            world.org.default_engine_id.as_deref(),
+        )
+        .map_err(|e| refuse(StatusCode::BAD_REQUEST, e.code()))?;
+    let engine = chosen.engine.clone();
 
     // Caller id must be a number this org owns and that the provider has verified.
     // Anything else would be caller-id spoofing, which is illegal in most of our markets
@@ -1346,6 +1448,16 @@ pub async fn put_settings(
             StatusCode::BAD_REQUEST,
             "consent_required_for_capture",
         ));
+    }
+
+    // The org's default tier is what a call uses when the dialer names none. Storing one a
+    // phone call cannot run (voice cloning is meetings-only) would only be set aside later;
+    // refuse it where the admin can see why.
+    if let Some(id) = body.default_engine_id.as_deref().filter(|i| !i.is_empty()) {
+        state
+            .engines
+            .for_phone(Some(id), None)
+            .map_err(|e| refuse(StatusCode::BAD_REQUEST, e.code()))?;
     }
 
     let countries_ok = |list: &[String]| {
