@@ -2022,6 +2022,18 @@ mod tests {
     /// Push a row's own next-check time into the past, so [`reconcile_due`] treats it as
     /// due right now.
     async fn make_due(pool: &crate::db::Pool, number_id: Uuid) {
+        // `reconcile_due` takes the oldest `batch` due rows of the WHOLE table. Rows other
+        // tests (and earlier integration-test binaries sharing this throwaway database) left
+        // due can fill that batch and starve this test's own row, which failed the suite now
+        // and then. Park everyone else so the scan can only find ours.
+        sqlx::query(
+            "UPDATE voip_numbers SET regulatory_next_check_at = now() + interval '1 day'
+              WHERE id <> $1 AND regulatory_next_check_at <= now()",
+        )
+        .bind(number_id)
+        .execute(pool)
+        .await
+        .unwrap();
         sqlx::query(
             "UPDATE voip_numbers SET regulatory_next_check_at = now() - interval '1 minute'
               WHERE id = $1",

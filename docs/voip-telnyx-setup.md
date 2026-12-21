@@ -317,6 +317,13 @@ Authorization: Bearer <admin or owner token>
   (`voip.diagnostics.viewed`, destination masked).
 - A tier that cannot carry phone audio (client-direct engines such as Enhanced) is refused,
   never substituted.
+- Pricing detail in the response: `rate.raw_cost_per_minute` (the carrier's deck rate before any
+  stale margin), `rate.fetched_at` / `fresh_until` / `expires_at`, `rate.stale_margin_percent`,
+  `quote.markup_amount` / `markup_percent`, and `quote.breakdown` (translation, destination,
+  stale margin, other — the lines sum exactly to `price_per_minute`). The same `breakdown` and a
+  `caller_id_options` list come back from the dialer's `POST …/voip/quote`.
+- `GET /version` reports the server version, commit and `started_at` (when this deploy began
+  serving); phone settings shows it next to the dashboard build and the signed-in account.
 
 ## 8. Rollback
 
