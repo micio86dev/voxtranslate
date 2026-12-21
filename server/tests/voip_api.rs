@@ -1540,6 +1540,58 @@ async fn two_simultaneous_requests_with_one_attempt_key_make_one_call() {
 }
 
 #[tokio::test]
+async fn the_call_detail_carries_what_was_quoted_held_and_presented() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing(&srv, org, &jwt, 5).await;
+    let created: Value = client()
+        .post(dial_url(&srv, org))
+        .bearer_auth(&jwt)
+        .json(&dial_body(&format!("click-{}", Uuid::new_v4())))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = created["call_id"].as_str().unwrap();
+
+    let d: Value = client()
+        .get(format!("{}/{id}", dial_url(&srv, org)))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(d["reserved_credits"], created["reserved_credits"]);
+    assert_eq!(d["quote_snapshot"]["engine_id"], d["engine_id"]);
+    assert!(d["quote_snapshot"]["price_per_minute"].is_string());
+    assert!(d["quote_snapshot"]["rate"]["outcome"].is_string());
+    assert!(
+        d["caller_e164"].is_string(),
+        "the presented number is shown"
+    );
+    assert!(d["provider_leg_ids"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty()));
+    // Fields that have no value yet are present and null, never absent.
+    for k in ["hangup_cause", "sip_code", "answered_at", "consent_method"] {
+        assert!(d.get(k).is_some(), "{k} must be in the payload");
+    }
+    // And the internal money still never leaks.
+    for k in [
+        "actual_provider_cost_usd",
+        "gross_margin",
+        "estimated_cost_usd",
+    ] {
+        assert!(d.get(k).is_none(), "{k} must stay server-side");
+    }
+}
+
+#[tokio::test]
 async fn a_different_attempt_key_is_a_different_call() {
     let srv = srv!();
     let (owner, jwt) = user(&srv).await;

@@ -53,3 +53,16 @@ BEGIN
             WHERE attempt_key IS NOT NULL;
     END IF;
 END $$;
+
+-- Provider events that matched no call. Ids and types only (no payload, no numbers): enough
+-- to prove an event was seen and to absorb its redelivery.
+CREATE TABLE IF NOT EXISTS voip_unmatched_events (
+    id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    provider          TEXT NOT NULL,
+    provider_event_id TEXT NOT NULL,
+    leg_id            TEXT NOT NULL,
+    event_type        TEXT NOT NULL,
+    occurred_at       TIMESTAMPTZ NOT NULL,
+    received_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (provider, provider_event_id)
+);
