@@ -1130,13 +1130,15 @@ const ENDING_GRACE_SECS: i64 = 180;
 /// long since stopped the clock. The call DID connect (`answered_at` is set), so it is
 /// completed and billed for the time it was answered, never released for free.
 pub async fn close_stuck_ending_calls(pool: &Pool, limit: i64) -> Result<Vec<Uuid>, sqlx::Error> {
-    let rows: Vec<(
+    /// `(call, session, quoted price, answered_at, ending since)`.
+    type EndingRow = (
         Uuid,
         Uuid,
         Option<Decimal>,
         chrono::DateTime<Utc>,
         chrono::DateTime<Utc>,
-    )> = sqlx::query_as(
+    );
+    let rows: Vec<EndingRow> = sqlx::query_as(
         "SELECT id, session_id, quoted_price_per_min, answered_at, updated_at
            FROM voip_calls
           WHERE status = 'ending' AND answered_at IS NOT NULL
