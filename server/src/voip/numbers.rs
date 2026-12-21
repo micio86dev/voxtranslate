@@ -615,7 +615,11 @@ pub async fn renew_due(
                 None => true,
             };
             if released {
-                sqlx::query(
+                // A failed write must not abort the rest of the due batch: every other
+                // number's renewal waits behind this loop. The carrier release is
+                // idempotent (a number it no longer holds is success), so the next sweep
+                // repeats both steps harmlessly and the row catches up.
+                match sqlx::query(
                     "UPDATE voip_numbers
                         SET status = 'released', outbound_enabled = FALSE,
                             inbound_enabled = FALSE, is_default = FALSE,
@@ -625,8 +629,19 @@ pub async fn renew_due(
                 )
                 .bind(id)
                 .execute(pool)
-                .await?;
-                tracing::info!(number = %id, org = %org_id, "number released at the end of its paid period");
+                .await
+                {
+                    Ok(_) => tracing::info!(
+                        number = %id,
+                        org = %org_id,
+                        "number released at the end of its paid period"
+                    ),
+                    Err(e) => tracing::error!(
+                        number = %id,
+                        org = %org_id,
+                        "number released at the carrier but the record was not updated; will retry: {e}"
+                    ),
+                }
             } else {
                 // Left due: the next sweep retries. Never charged in the meantime.
                 tracing::error!(number = %id, org = %org_id, "could not release a cancelled number at the carrier; will retry");
