@@ -1392,6 +1392,295 @@ async fn concurrent_dials_cannot_exceed_the_cap() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// One click, one call (attempt key)
+// ---------------------------------------------------------------------------
+
+fn dial_url(srv: &Server, org: Uuid) -> String {
+    format!("{}/api/business/organizations/{org}/voip/calls", base(srv))
+}
+
+fn dial_body(key: &str) -> Value {
+    json!({
+        "destination": "+393201234567",
+        "source_language": "en",
+        "target_language": "it",
+        "attempt_key": key,
+    })
+}
+
+fn dials_made(srv: &Server) -> usize {
+    srv.provider
+        .as_ref()
+        .expect("the mock provider")
+        .commands()
+        .iter()
+        .filter(|c| matches!(c, MockCommand::Dial(_)))
+        .count()
+}
+
+#[tokio::test]
+async fn the_same_attempt_key_dials_once_holds_once_and_returns_the_same_call() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing(&srv, org, &jwt, 5).await;
+    let key = format!("click-{}", Uuid::new_v4());
+    let before_dials = dials_made(&srv);
+    let before: i32 = sqlx::query_scalar("SELECT credits_balance FROM organizations WHERE id = $1")
+        .bind(org)
+        .fetch_one(&srv.pool)
+        .await
+        .unwrap();
+
+    let first = client()
+        .post(dial_url(&srv, org))
+        .bearer_auth(&jwt)
+        .json(&dial_body(&key))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::CREATED);
+    let first: Value = first.json().await.unwrap();
+
+    // The double click, the retry, the flaky network.
+    let again = client()
+        .post(dial_url(&srv, org))
+        .bearer_auth(&jwt)
+        .json(&dial_body(&key))
+        .send()
+        .await
+        .unwrap();
+    assert!(again.status().is_success(), "a repeat must not be an error");
+    let again: Value = again.json().await.unwrap();
+
+    assert_eq!(
+        again["call_id"], first["call_id"],
+        "the same call, not a second one"
+    );
+    assert_eq!(again["room"], first["room"]);
+    assert_eq!(again["reserved_credits"], first["reserved_credits"]);
+    assert_eq!(
+        dials_made(&srv) - before_dials,
+        1,
+        "the carrier is asked once"
+    );
+
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM voip_calls WHERE org_id = $1 AND attempt_key = $2",
+    )
+    .bind(org)
+    .bind(&key)
+    .fetch_one(&srv.pool)
+    .await
+    .unwrap();
+    assert_eq!(rows, 1);
+
+    let after: i32 = sqlx::query_scalar("SELECT credits_balance FROM organizations WHERE id = $1")
+        .bind(org)
+        .fetch_one(&srv.pool)
+        .await
+        .unwrap();
+    let held = first["reserved_credits"].as_i64().unwrap() as i32;
+    assert_eq!(after, before - held, "one hold, however many clicks");
+
+    // …and the stored hold is the one the reply names, so the detail can show it.
+    let stored: Option<i32> =
+        sqlx::query_scalar("SELECT reserved_credits FROM voip_calls WHERE id = $1::uuid")
+            .bind(first["call_id"].as_str().unwrap())
+            .fetch_one(&srv.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, Some(held));
+}
+
+#[tokio::test]
+async fn two_simultaneous_requests_with_one_attempt_key_make_one_call() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing(&srv, org, &jwt, 5).await;
+    let key = format!("click-{}", Uuid::new_v4());
+    let url = dial_url(&srv, org);
+    let body = dial_body(&key);
+    let before_dials = dials_made(&srv);
+
+    let (a, b) = tokio::join!(
+        client().post(&url).bearer_auth(&jwt).json(&body).send(),
+        client().post(&url).bearer_auth(&jwt).json(&body).send(),
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert!(
+        a.status().is_success() && b.status().is_success(),
+        "{} {}",
+        a.status(),
+        b.status()
+    );
+    let (a, b): (Value, Value) = (a.json().await.unwrap(), b.json().await.unwrap());
+    assert_eq!(a["call_id"], b["call_id"]);
+
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM voip_calls WHERE org_id = $1 AND attempt_key = $2",
+    )
+    .bind(org)
+    .bind(&key)
+    .fetch_one(&srv.pool)
+    .await
+    .unwrap();
+    assert_eq!(rows, 1, "the unique index, not luck, is what holds this");
+    assert_eq!(dials_made(&srv) - before_dials, 1);
+    let holds: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM voip_credit_reservations WHERE call_id = $1::uuid",
+    )
+    .bind(a["call_id"].as_str().unwrap())
+    .fetch_one(&srv.pool)
+    .await
+    .unwrap();
+    assert_eq!(holds, 1);
+}
+
+#[tokio::test]
+async fn the_call_detail_carries_what_was_quoted_held_and_presented() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing(&srv, org, &jwt, 5).await;
+    let created: Value = client()
+        .post(dial_url(&srv, org))
+        .bearer_auth(&jwt)
+        .json(&dial_body(&format!("click-{}", Uuid::new_v4())))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = created["call_id"].as_str().unwrap();
+
+    let d: Value = client()
+        .get(format!("{}/{id}", dial_url(&srv, org)))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(d["reserved_credits"], created["reserved_credits"]);
+    assert_eq!(d["quote_snapshot"]["engine_id"], d["engine_id"]);
+    assert!(d["quote_snapshot"]["price_per_minute"].is_string());
+    assert!(d["quote_snapshot"]["rate"]["outcome"].is_string());
+    assert!(
+        d["caller_e164"].is_string(),
+        "the presented number is shown"
+    );
+    assert!(d["provider_leg_ids"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty()));
+    // Fields that have no value yet are present and null, never absent.
+    for k in ["hangup_cause", "sip_code", "answered_at", "consent_method"] {
+        assert!(d.get(k).is_some(), "{k} must be in the payload");
+    }
+    // And the internal money still never leaks.
+    for k in [
+        "actual_provider_cost_usd",
+        "gross_margin",
+        "estimated_cost_usd",
+    ] {
+        assert!(d.get(k).is_none(), "{k} must stay server-side");
+    }
+}
+
+#[tokio::test]
+async fn a_different_attempt_key_is_a_different_call() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing(&srv, org, &jwt, 5).await;
+
+    let a: Value = client()
+        .post(dial_url(&srv, org))
+        .bearer_auth(&jwt)
+        .json(&dial_body(&format!("click-{}", Uuid::new_v4())))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let b: Value = client()
+        .post(dial_url(&srv, org))
+        .bearer_auth(&jwt)
+        .json(&dial_body(&format!("click-{}", Uuid::new_v4())))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(a["call_id"], b["call_id"]);
+}
+
+#[tokio::test]
+async fn an_unusable_attempt_key_is_refused_before_anything_happens() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing(&srv, org, &jwt, 5).await;
+    let before_dials = dials_made(&srv);
+
+    for bad in [
+        "short",
+        &"x".repeat(101),
+        "has space in it",
+        "tab\tinside-key",
+    ] {
+        let res = client()
+            .post(dial_url(&srv, org))
+            .bearer_auth(&jwt)
+            .json(&dial_body(bad))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "key {bad:?}");
+        let body: Value = res.json().await.unwrap();
+        assert_eq!(body["error"], "bad_attempt_key");
+    }
+    assert_eq!(dials_made(&srv), before_dials);
+}
+
+#[tokio::test]
+async fn a_dial_without_a_key_behaves_exactly_as_before() {
+    // Old clients send no key. Two such dials are two calls, subject to the usual caps.
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing(&srv, org, &jwt, 5).await;
+    let body =
+        json!({"destination": "+393201234567", "source_language": "en", "target_language": "it"});
+    let a: Value = client()
+        .post(dial_url(&srv, org))
+        .bearer_auth(&jwt)
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let b: Value = client()
+        .post(dial_url(&srv, org))
+        .bearer_auth(&jwt)
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(a["call_id"], b["call_id"]);
+}
+
 #[tokio::test]
 async fn a_dial_that_gets_through_the_gate_holds_credits_and_appears_in_history() {
     // The happy path, end to end over HTTP against the mock provider: no telco, no

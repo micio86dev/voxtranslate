@@ -32,9 +32,9 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::{
-    CallLeg, Cdr, DialRequest, DocumentUpload, FieldValue, GatherConfig, GroupStatus, LegId,
-    MediaStreamConfig, MediaTrack, NumberKind, NumberOffer, NumberSearch, NumberStatus, OrderRef,
-    OrderStatus, PlayRequest, ProviderCapabilities, ProviderError, ProviderEvent,
+    CallLeg, Cdr, DialRequest, DocumentUpload, EventDetail, FieldValue, GatherConfig, GroupStatus,
+    LegId, MediaStreamConfig, MediaTrack, NumberKind, NumberOffer, NumberSearch, NumberStatus,
+    OrderRef, OrderStatus, PlayRequest, ProviderCapabilities, ProviderError, ProviderEvent,
     ProviderEventKind, ProviderMetadata, ProviderNumberId, PurchaseRequest, PurchasedNumber,
     RecordingConfig, RecordingDownloadUrl, RequirementGroup, RequirementGroupId, RequirementKind,
     RequirementQuery, RequirementSpec, RequirementsStatus, SipConnection, SubOrderId,
@@ -908,6 +908,10 @@ struct TelnyxPayload {
     #[serde(default)]
     hangup_cause: Option<String>,
     #[serde(default)]
+    sip_hangup_cause: Option<String>,
+    #[serde(default)]
+    hangup_source: Option<String>,
+    #[serde(default)]
     digit: Option<String>,
     #[serde(default)]
     digits: Option<String>,
@@ -1027,6 +1031,7 @@ fn normalise(body: &[u8]) -> Result<ProviderEvent, WebhookError> {
         let kind = parse_number_order_event(&env.data.event_type, &payload);
         return Ok(ProviderEvent {
             provider: TELNYX_ID,
+            detail: Default::default(),
             event_id: env.data.id,
             // No call leg exists for an order event. `apply()` resolves nothing for an
             // empty leg id and writes nothing — the honest no-op design D5 requires; the
@@ -1124,7 +1129,23 @@ fn normalise(body: &[u8]) -> Result<ProviderEvent, WebhookError> {
             .and_then(decode_client_state),
         occurred_at: env.data.occurred_at,
         kind,
+        detail: hangup_detail(&env.data.payload),
     })
+}
+
+/// Hangup facts from a `call.hangup` payload; empty for every other event.
+fn hangup_detail(p: &TelnyxPayload) -> EventDetail {
+    EventDetail {
+        hangup_cause: p.hangup_cause.clone().filter(|c| !c.is_empty()),
+        // Telnyx sends the SIP code as a string ("200"). Anything unparseable is "not
+        // reported", never 0.
+        sip_code: p
+            .sip_hangup_cause
+            .as_deref()
+            .and_then(|c| c.trim().parse::<i32>().ok())
+            .filter(|c| (100..700).contains(c)),
+        hangup_source: p.hangup_source.clone().filter(|c| !c.is_empty()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2271,6 +2292,28 @@ mod tests {
             assert_eq!(ev.leg_id, LegId::new("v3:leg-abc"));
             assert_eq!(ev.client_state.as_deref(), Some("call-42"), "{raw}");
         }
+    }
+
+    #[test]
+    fn a_hangup_carries_the_providers_cause_and_sip_code_and_nothing_else_does() {
+        let body = event_body(
+            "call.hangup",
+            json!({"hangup_cause": "normal_clearing", "sip_hangup_cause": "200",
+                   "hangup_source": "callee"}),
+        );
+        let ev = normalise(&body).unwrap();
+        assert_eq!(ev.detail.hangup_cause.as_deref(), Some("normal_clearing"));
+        assert_eq!(ev.detail.sip_code, Some(200));
+        assert_eq!(ev.detail.hangup_source.as_deref(), Some("callee"));
+
+        // Unparseable or out-of-range SIP codes are "not reported", never 0.
+        for bad in ["", "abc", "0", "9999", "-1"] {
+            let b = event_body("call.hangup", json!({"sip_hangup_cause": bad}));
+            assert_eq!(normalise(&b).unwrap().detail.sip_code, None, "{bad:?}");
+        }
+        // No payload fields at all: everything None.
+        let b = event_body("call.hangup", json!({}));
+        assert_eq!(normalise(&b).unwrap().detail, EventDetail::default());
     }
 
     #[test]

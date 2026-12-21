@@ -1746,6 +1746,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
         let hangup = crate::telephony::ProviderEvent {
             provider: crate::telephony::mock::MOCK_ID,
+            detail: Default::default(),
             event_id: format!("{}-hangup", f.tag),
             leg_id: crate::telephony::LegId::new(format!("leg-{}", f.tag)),
             client_state: Some(f.call.to_string()),
@@ -1909,6 +1910,7 @@ mod tests {
         // The carrier's hangup webhook then arrives, same as any ordinary call end.
         let hangup = crate::telephony::ProviderEvent {
             provider: crate::telephony::mock::MOCK_ID,
+            detail: Default::default(),
             event_id: format!("{}-hangup", f.tag),
             leg_id: crate::telephony::LegId::new(format!("leg-{}", f.tag)),
             client_state: Some(f.call.to_string()),

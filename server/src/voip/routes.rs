@@ -336,6 +336,8 @@ pub async fn quote(
         transcribe: body.transcribe,
         ai_analysis: body.ai_analysis,
         estimated_minutes: body.estimated_minutes.unwrap_or(10),
+        // A quote never dials, so it never needs the key.
+        attempt_key: None,
     };
     let intent = service::capture_intent(cfg, &world.org, &opts);
     let minutes = service::hold_minutes(opts.estimated_minutes, &world.org, cfg);
@@ -564,6 +566,10 @@ pub struct DialBody {
     ai_analysis: bool,
     #[serde(default)]
     estimated_minutes: Option<i32>,
+    /// One key per click of "Call"; a repeat returns the existing call. 8-100 printable
+    /// ASCII characters.
+    #[serde(default)]
+    attempt_key: Option<String>,
 }
 
 /// `POST …/voip/calls` — place a call.
@@ -577,6 +583,14 @@ pub async fn dial(
     require_role(pool, org_id, user.user_id, MEMBER).await?;
     let cfg = cfg(&state)?;
     let provider = provider(&state)?;
+
+    // The key is client-supplied and stored: bounded, and printable ASCII only.
+    if let Some(k) = body.attempt_key.as_deref() {
+        let ok = (8..=100).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_graphic());
+        if !ok {
+            return Err(refuse(StatusCode::BAD_REQUEST, "bad_attempt_key"));
+        }
+    }
 
     let dest = E164::parse(&body.destination).map_err(|e| err_response(VoipError::BadNumber(e)))?;
 
@@ -627,6 +641,7 @@ pub async fn dial(
         transcribe: body.transcribe,
         ai_analysis: body.ai_analysis,
         estimated_minutes: body.estimated_minutes.unwrap_or(10),
+        attempt_key: body.attempt_key.clone(),
     };
     let intent = service::capture_intent(cfg, &world.org, &opts);
     let minutes = service::hold_minutes(opts.estimated_minutes, &world.org, cfg);
@@ -686,6 +701,21 @@ pub async fn dial(
     )
     .await
     .map_err(err_response)?;
+
+    // One structured line per call placed, with everything an on-call needs to answer
+    // "which call was that and what was it priced from" without touching the database.
+    // The destination is the pseudonym and the prefix, never the number.
+    tracing::info!(
+        call_id = %created.call_id,
+        org_id = %org_id,
+        engine_id = %opts.engine_id,
+        country = %dest.region(),
+        recipient = %dest.pseudonym(&cfg.pseudonym_key),
+        price_per_minute = %created.price_per_minute,
+        reserved_credits = created.reserved_credits,
+        attempt_key_present = opts.attempt_key.is_some(),
+        "voip call placed"
+    );
 
     crate::business::audit::log_audit_event(
         pool,
@@ -903,9 +933,25 @@ struct CallDetailRow {
     target_language: String,
     engine_id: String,
     started_at: DateTime<Utc>,
+    answered_at: Option<DateTime<Utc>>,
     ended_at: Option<DateTime<Utc>>,
     duration_seconds: Option<i32>,
     credits_consumed: i32,
+    /// The number the call was placed FROM — the one the recipient saw.
+    caller_e164: Option<String>,
+    /// Credits held when the call was placed. `None` for calls that predate the column.
+    reserved_credits: Option<i32>,
+    /// Why the provider says it ended, verbatim (`normal_clearing`, `user_busy`, …) and the
+    /// SIP code. `None` = not reported, which is not the same as a clean hangup.
+    hangup_cause: Option<String>,
+    sip_code: Option<i32>,
+    /// How consent was given (`dtmf`, `announcement`, …); `None` when the call predates it.
+    consent_method: Option<String>,
+    /// What the customer was shown at dial time: tier, matched prefix, rate age, stale flag,
+    /// price per minute. The detail reads THIS, so estimate and detail cannot disagree.
+    quote_snapshot: Option<serde_json::Value>,
+    /// The carrier's leg ids, for a support conversation with the provider.
+    provider_leg_ids: Vec<String>,
     quoted_price_per_min: Option<Decimal>,
     /// `"pending"` until the provider rates the leg, then `"final"`.
     ///
@@ -961,7 +1007,9 @@ pub async fn detail(
                 CASE WHEN c.status NOT IN ('completed', 'failed') THEN s.room END AS room,
                 c.status, c.failure_reason, c.direction, c.recipient_e164,
                 c.recipient_country, c.source_language, c.target_language, c.engine_id,
-                c.started_at, c.ended_at, c.duration_seconds, c.credits_consumed,
+                c.started_at, c.answered_at, c.ended_at, c.duration_seconds, c.credits_consumed,
+                c.caller_e164, c.reserved_credits, c.hangup_cause, c.sip_code,
+                c.consent_method, c.quote_snapshot, c.provider_leg_ids,
                 c.quoted_price_per_min,
                 CASE WHEN c.actual_provider_cost_usd IS NULL THEN 'pending' ELSE 'final' END
                     AS cost_status,

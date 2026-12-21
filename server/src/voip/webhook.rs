@@ -81,6 +81,22 @@ pub async fn apply(pool: &Pool, event: &ProviderEvent) -> Result<Ingest, sqlx::E
     let call: Option<CallRow> = resolve_call(&mut tx, event).await?;
 
     let Some((call_id, session_id, status_raw, price_per_min, answered_at)) = call else {
+        // Kept, not dropped: an event for a call we cannot find is either a replay of
+        // something that was purged or a call placed outside this system, and "we saw it"
+        // is what an audit needs. Only ids and types — no payload, no numbers.
+        sqlx::query(
+            "INSERT INTO voip_unmatched_events
+                (provider, provider_event_id, leg_id, event_type, occurred_at)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (provider, provider_event_id) DO NOTHING",
+        )
+        .bind(event.provider)
+        .bind(&event.event_id)
+        .bind(event.leg_id.as_str())
+        .bind(event_type_name(&event.kind))
+        .bind(event.occurred_at)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         return Ok(Ingest::Unknown);
     };
@@ -309,6 +325,21 @@ async fn apply_side_effects(
     event: &ProviderEvent,
 ) -> Result<(), sqlx::Error> {
     match &event.kind {
+        ProviderEventKind::Hangup { .. } => {
+            // Why it ended, as the provider said it. COALESCE: the first report wins, so a
+            // redelivery or a second leg's hangup cannot overwrite the cause of the first.
+            sqlx::query(
+                "UPDATE voip_calls
+                 SET hangup_cause = COALESCE(hangup_cause, $2),
+                     sip_code = COALESCE(sip_code, $3)
+                 WHERE id = $1",
+            )
+            .bind(call_id)
+            .bind(event.detail.hangup_cause.as_deref())
+            .bind(event.detail.sip_code)
+            .execute(&mut **tx)
+            .await?;
+        }
         ProviderEventKind::RecordingStarted => {
             sqlx::query(
                 "UPDATE voip_calls
@@ -500,6 +531,20 @@ pub async fn run_sweep(state: crate::AppState, interval: std::time::Duration, ba
                 }
             }
             Err(e) => tracing::error!(error = %e, "voip stall reaper failed"),
+        }
+
+        match close_stuck_ending_calls(pool, batch).await {
+            Ok(ids) if ids.is_empty() => {}
+            Ok(ids) => {
+                tracing::warn!(
+                    count = ids.len(),
+                    "completed calls whose hangup webhook never arrived"
+                );
+                for id in ids {
+                    crate::voip::session::reclaim(&state, id);
+                }
+            }
+            Err(e) => tracing::error!(error = %e, "voip ending reaper failed"),
         }
 
         match settle_finished_calls(pool, batch).await {
@@ -895,6 +940,70 @@ pub async fn fail_stalled_calls(pool: &Pool, limit: i64) -> Result<Vec<Uuid>, sq
     Ok(ids)
 }
 
+/// How long a call may sit in `ending` before we stop waiting for the hangup webhook.
+const ENDING_GRACE_SECS: i64 = 180;
+
+/// Close calls stuck in `ending` because the provider's hangup webhook never arrived.
+///
+/// `ending` means "we asked for the hangup". The state moves on when the provider's
+/// `call.hangup` lands; if that delivery is lost, the call stays live in our records for
+/// ever — holding a concurrency slot and the customer's credit hold, while the carrier has
+/// long since stopped the clock. The call DID connect (`answered_at` is set), so it is
+/// completed and billed for the time it was answered, never released for free.
+pub async fn close_stuck_ending_calls(pool: &Pool, limit: i64) -> Result<Vec<Uuid>, sqlx::Error> {
+    let rows: Vec<(Uuid, Uuid, Option<Decimal>, chrono::DateTime<Utc>)> = sqlx::query_as(
+        "SELECT id, session_id, quoted_price_per_min, answered_at
+           FROM voip_calls
+          WHERE status = 'ending' AND answered_at IS NOT NULL
+            AND updated_at < now() - make_interval(secs => $1)
+          ORDER BY updated_at
+          LIMIT $2",
+    )
+    .bind(ENDING_GRACE_SECS as f64)
+    .bind(limit.clamp(1, 200))
+    .fetch_all(pool)
+    .await?;
+
+    let mut closed = Vec::new();
+    for (call_id, session_id, price, answered_at) in rows {
+        let mut tx = pool.begin().await?;
+        let now = Utc::now();
+        let duration = (now - answered_at).num_seconds().max(0) as i32;
+        // Guarded on the state, so a hangup webhook that lands meanwhile wins and this
+        // becomes a no-op rather than a second settlement.
+        let moved = sqlx::query(
+            "UPDATE voip_calls
+                SET status = 'completed', ended_at = COALESCE(ended_at, $2),
+                    duration_seconds = COALESCE(duration_seconds, $3),
+                    hangup_cause = COALESCE(hangup_cause, 'unreported'),
+                    transcription_status = CASE WHEN transcription_status = 'live'
+                                                THEN 'ready' ELSE transcription_status END,
+                    updated_at = $2
+              WHERE id = $1 AND status = 'ending'",
+        )
+        .bind(call_id)
+        .bind(now)
+        .bind(duration)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if moved == 1 {
+            settle(
+                &mut tx,
+                call_id,
+                session_id,
+                CallState::Completed,
+                price,
+                duration,
+            )
+            .await?;
+            closed.push(call_id);
+        }
+        tx.commit().await?;
+    }
+    Ok(closed)
+}
+
 /// Close any hold left open on a call that has already finished.
 ///
 /// A recovery sweep, not the happy path — [`apply`] settles atomically. This exists for
@@ -1006,6 +1115,7 @@ mod tests {
         fn event(&self, id: &str, kind: ProviderEventKind) -> ProviderEvent {
             ProviderEvent {
                 provider: MOCK_ID,
+                detail: Default::default(),
                 event_id: format!("{}-{id}", self.tag),
                 leg_id: self.leg(),
                 client_state: None,
@@ -1378,6 +1488,145 @@ mod tests {
             880,
             "1000 - 120 actually used; the other 180 held came back"
         );
+    }
+
+    #[tokio::test]
+    async fn the_providers_reason_for_hanging_up_is_kept_and_the_first_report_wins() {
+        let Some(f) = setup(1000, "0.60").await else {
+            eprintln!("skipping — no DATABASE_URL");
+            return;
+        };
+        let mut a = f.event("a", ProviderEventKind::Answered);
+        a.occurred_at = Utc::now() - chrono::Duration::seconds(10);
+        apply(&f.pool, &a).await.unwrap();
+
+        let mut h = f.event(
+            "h",
+            ProviderEventKind::Hangup {
+                cause: FailureReason::Unmapped,
+            },
+        );
+        h.detail = crate::telephony::EventDetail {
+            hangup_cause: Some("normal_clearing".into()),
+            sip_code: Some(200),
+            hangup_source: Some("callee".into()),
+        };
+        apply(&f.pool, &h).await.unwrap();
+
+        // A later, different report (second leg, late redelivery under a new id).
+        let mut h2 = f.event(
+            "h2",
+            ProviderEventKind::Hangup {
+                cause: FailureReason::Unmapped,
+            },
+        );
+        h2.detail = crate::telephony::EventDetail {
+            hangup_cause: Some("call_rejected".into()),
+            sip_code: Some(603),
+            hangup_source: None,
+        };
+        apply(&f.pool, &h2).await.unwrap();
+
+        let (cause, sip): (Option<String>, Option<i32>) =
+            sqlx::query_as("SELECT hangup_cause, sip_code FROM voip_calls WHERE id = $1")
+                .bind(f.call)
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+        assert_eq!(cause.as_deref(), Some("normal_clearing"));
+        assert_eq!(sip, Some(200));
+    }
+
+    #[tokio::test]
+    async fn an_event_for_an_unknown_call_is_recorded_once_and_changes_nothing() {
+        let Some(f) = setup(1000, "0.60").await else {
+            eprintln!("skipping — no DATABASE_URL");
+            return;
+        };
+        let mut e = f.event("ghost", ProviderEventKind::Answered);
+        e.leg_id = LegId::new(format!("nobody-{}", f.tag));
+        assert!(matches!(apply(&f.pool, &e).await.unwrap(), Ingest::Unknown));
+        assert!(matches!(apply(&f.pool, &e).await.unwrap(), Ingest::Unknown));
+
+        let n: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM voip_unmatched_events WHERE provider_event_id = $1",
+        )
+        .bind(&e.event_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(n, 1, "a replay is absorbed, not stored twice");
+        assert_eq!(
+            status(&f.pool, f.call).await,
+            "dialing",
+            "no other call moved"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_call_stuck_in_ending_is_completed_billed_and_settled_exactly_once() {
+        let Some(f) = setup(1000, "0.60").await else {
+            eprintln!("skipping — no DATABASE_URL");
+            return;
+        };
+        reservation::reserve(&f.pool, f.org, f.call, f.session, None, 300)
+            .await
+            .unwrap();
+        // Answered 2 minutes ago, hangup requested, and the provider's hangup webhook lost.
+        sqlx::query(
+            "UPDATE voip_calls SET status = 'ending',
+                 answered_at = now() - interval '120 seconds',
+                 updated_at = now() - interval '10 minutes'
+             WHERE id = $1",
+        )
+        .bind(f.call)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+        // A wide batch: the database is shared, and the oldest stuck rows go first.
+        let closed = close_stuck_ending_calls(&f.pool, 200).await.unwrap();
+        assert!(closed.contains(&f.call));
+        assert_eq!(status(&f.pool, f.call).await, "completed");
+        let (credits, cause): (i32, Option<String>) =
+            sqlx::query_as("SELECT credits_consumed, hangup_cause FROM voip_calls WHERE id = $1")
+                .bind(f.call)
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+        assert_eq!(cause.as_deref(), Some("unreported"));
+        // ~2 minutes at $0.60/min: billed, never released for free.
+        assert!((115..=125).contains(&credits), "billed {credits}");
+
+        // Second pass: nothing left to close, no second settlement.
+        assert!(close_stuck_ending_calls(&f.pool, 200)
+            .await
+            .unwrap()
+            .iter()
+            .all(|id| *id != f.call));
+        settle_finished_calls(&f.pool, 50).await.unwrap();
+        let after = balance(&f.pool, f.org).await;
+        settle_finished_calls(&f.pool, 50).await.unwrap();
+        assert_eq!(balance(&f.pool, f.org).await, after);
+        assert_eq!(after, 1000 - credits);
+    }
+
+    #[tokio::test]
+    async fn a_call_that_only_just_started_ending_is_left_to_the_webhook() {
+        let Some(f) = setup(1000, "0.60").await else {
+            eprintln!("skipping — no DATABASE_URL");
+            return;
+        };
+        sqlx::query(
+            "UPDATE voip_calls SET status = 'ending', answered_at = now() - interval '30 seconds',
+                 updated_at = now() WHERE id = $1",
+        )
+        .bind(f.call)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        close_stuck_ending_calls(&f.pool, 50).await.unwrap();
+        assert_eq!(status(&f.pool, f.call).await, "ending");
     }
 
     #[tokio::test]

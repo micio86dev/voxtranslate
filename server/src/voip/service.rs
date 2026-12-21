@@ -117,6 +117,9 @@ pub struct DialOptions {
     /// holding more than the call can possibly cost is just money the org cannot spend
     /// elsewhere.
     pub estimated_minutes: i32,
+    /// One client-chosen key per click of "Call". The same key never dials twice: a repeat
+    /// answers with the call that already exists. `None` (old clients, tests) = no dedupe.
+    pub attempt_key: Option<String>,
 }
 
 /// The per-org settings row, as stored.
@@ -718,6 +721,19 @@ pub async fn dial(
     rooms: &crate::rooms::RoomManager,
     live: &session::LiveCalls,
 ) -> Result<CallCreated, VoipError> {
+    // Already dialled under this attempt key? Answer with that call. Checked before the room
+    // exists, so a repeat costs nothing: no phone peer, no hold, no carrier request.
+    if let Some(key) = opts.attempt_key.as_deref() {
+        if let Some(existing) = existing_attempt(pool, org_id, key).await? {
+            tracing::info!(
+                call_id = %existing.call_id,
+                org_id = %org_id,
+                "voip dial repeated under the same attempt key — returning the existing call"
+            );
+            return Ok(existing);
+        }
+    }
+
     // The room exists BEFORE the call rows, and its session id becomes the call's. See
     // `session::PhonePeer::session_id` — the browser caller joins this same room by the
     // ordinary path and files its transcript under the room's id, so a call session with
@@ -787,16 +803,17 @@ pub async fn dial(
     .await?
     .flatten();
 
-    let call_id: Uuid = sqlx::query_scalar(
+    let call_id: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO voip_calls
             (session_id, org_id, user_id, project_id, contact_id, provider, provider_region,
              direction, caller_e164, recipient_e164, recipient_pseudonym, recipient_country,
              source_language, target_language, engine_id, eu_processing_required,
              status, consent_policy, consent_status, estimated_cost_usd,
              quoted_price_per_min, recording_status, transcription_status,
-             ai_analysis_requested)
+             ai_analysis_requested, attempt_key, quote_snapshot)
          VALUES ($1, $2, $3, $4, $22, $5, $6, 'outbound', $7, $8, $9, $10, $11, $12, $13, $14,
-                 'created', $15, $16, $17, $18, $19, $20, $21)
+                 'created', $15, $16, $17, $18, $19, $20, $21, $23, $24)
+         ON CONFLICT (org_id, attempt_key) WHERE attempt_key IS NOT NULL DO NOTHING
          RETURNING id",
     )
     .bind(session_id)
@@ -823,8 +840,21 @@ pub async fn dial(
     // transcript is finished — long after this request is gone.
     .bind(intent.ai_analysis)
     .bind(contact_id)
-    .fetch_one(&mut *tx)
+    .bind(opts.attempt_key.as_deref())
+    .bind(quote_snapshot(opts, quote, &world.rate_detail))
+    .fetch_optional(&mut *tx)
     .await?;
+    // `None` = a concurrent request with the same attempt key inserted first and the unique
+    // index refused this one. Leave through the existing call; `guard` takes the unused
+    // phone peer back out of the room as this returns.
+    let Some(call_id) = call_id else {
+        drop(tx);
+        let key = opts.attempt_key.as_deref().unwrap_or_default();
+        return match existing_attempt(pool, org_id, key).await? {
+            Some(existing) => Ok(existing),
+            None => Err(VoipError::Refused(FailureReason::ConcurrencyLimit)),
+        };
+    };
 
     // Committing releases the admission lock. The row now exists and counts towards the
     // caps, so the next dial sees it — which is the whole point of doing it here.
@@ -841,7 +871,14 @@ pub async fn dial(
     )
     .await?
     {
-        ReserveOutcome::Held(_) => {}
+        ReserveOutcome::Held(_) => {
+            // Written so the detail can show the hold, and so a repeat dial can return it.
+            sqlx::query("UPDATE voip_calls SET reserved_credits = $2 WHERE id = $1")
+                .bind(call_id)
+                .bind(quote.reserve_credits)
+                .execute(pool)
+                .await?;
+        }
         ReserveOutcome::Insufficient { .. } => {
             crate::metrics::record_voip_reservation_failure();
             fail(pool, call_id, FailureReason::InsufficientCredits).await?;
@@ -909,6 +946,49 @@ pub async fn dial(
             Err(VoipError::Refused(reason))
         }
     }
+}
+
+/// What the customer was shown when they pressed Call, kept on the call.
+fn quote_snapshot(opts: &DialOptions, quote: &Quote, rate: &RateDetail) -> serde_json::Value {
+    serde_json::json!({
+        "engine_id": opts.engine_id,
+        "price_per_minute": quote.price_per_minute.to_string(),
+        "estimated_minutes": quote.estimated_minutes,
+        "reserve_credits": quote.reserve_credits,
+        "rate": {
+            "outcome": format!("{:?}", rate.outcome).to_lowercase(),
+            "stale": rate.outcome == RateOutcome::Stale,
+            "matched_prefix": rate.matched_prefix,
+            "age_secs": rate.age_secs,
+        },
+    })
+}
+
+/// The call already created under `(org, attempt_key)`, if any, in the shape `dial` returns.
+async fn existing_attempt(
+    pool: &Pool,
+    org_id: Uuid,
+    key: &str,
+) -> Result<Option<CallCreated>, sqlx::Error> {
+    let row: Option<(Uuid, Uuid, String, String, Decimal, Option<i32>)> = sqlx::query_as(
+        "SELECT c.id, c.session_id, s.room, c.status, c.quoted_price_per_min, c.reserved_credits
+           FROM voip_calls c JOIN call_sessions s ON s.id = c.session_id
+          WHERE c.org_id = $1 AND c.attempt_key = $2",
+    )
+    .bind(org_id)
+    .bind(key)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(
+        |(call_id, session_id, room, status, price, reserved)| CallCreated {
+            call_id,
+            session_id,
+            room,
+            status: CallState::parse(&status).unwrap_or(CallState::Dialing),
+            reserved_credits: reserved.unwrap_or(0),
+            price_per_minute: price,
+        },
+    ))
 }
 
 async fn fail(pool: &Pool, call_id: Uuid, reason: FailureReason) -> Result<(), sqlx::Error> {
@@ -1453,6 +1533,7 @@ mod tests {
             transcribe: true,
             ai_analysis: true,
             estimated_minutes: 10,
+            attempt_key: None,
         };
 
         // The org has everything off: asking for it changes nothing.
@@ -1509,6 +1590,7 @@ mod tests {
             transcribe: true,
             ai_analysis: true,
             estimated_minutes: 10,
+            attempt_key: None,
         };
         let i = capture_intent(&c, &org, &opts);
         assert!(i.recording);

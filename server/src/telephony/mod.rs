@@ -296,6 +296,21 @@ pub struct ProviderEvent {
     pub client_state: Option<String>,
     pub occurred_at: DateTime<Utc>,
     pub kind: ProviderEventKind,
+    /// Facts the provider reports alongside the event that are not lifecycle: kept so the
+    /// call detail can say WHY a call ended, instead of only that it did.
+    pub detail: EventDetail,
+}
+
+/// Provider-reported facts about an event. Everything optional: a provider that does not
+/// send a field leaves it `None`, and `None` is rendered as "not reported", never as zero.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EventDetail {
+    /// The provider's own hangup cause, verbatim (`normal_clearing`, `user_busy`, …).
+    pub hangup_cause: Option<String>,
+    /// SIP response code at hangup (200, 486, 603, …).
+    pub sip_code: Option<i32>,
+    /// Who ended the call, as the provider names it (`caller`, `callee`, `unknown`).
+    pub hangup_source: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

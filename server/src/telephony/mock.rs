@@ -967,6 +967,7 @@ impl TelephonyProvider for MockTelephonyProvider {
 
         Ok(ProviderEvent {
             provider: MOCK_ID,
+            detail: Default::default(),
             event_id: parsed.event_id,
             leg_id: LegId::new(parsed.leg_id),
             client_state: parsed.client_state,
