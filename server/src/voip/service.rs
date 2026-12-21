@@ -117,6 +117,9 @@ pub struct DialOptions {
     /// holding more than the call can possibly cost is just money the org cannot spend
     /// elsewhere.
     pub estimated_minutes: i32,
+    /// One client-chosen key per click of "Call". The same key never dials twice: a repeat
+    /// answers with the call that already exists. `None` (old clients, tests) = no dedupe.
+    pub attempt_key: Option<String>,
 }
 
 /// The per-org settings row, as stored.
@@ -567,6 +570,50 @@ pub fn capture_intent(cfg: &VoipConfig, org: &OrgSettings, opts: &DialOptions) -
     .normalised()
 }
 
+/// Why a capture the product offers is NOT happening on this call, one code per capture
+/// (`None` = it is happening, or nothing was asked for and nothing is owed).
+///
+/// Stored on the call so the detail page can say "not requested" or "turned off for your
+/// organisation" instead of hiding the section — a missing recording and a failed one used
+/// to look identical. Codes are stable machine strings; the dashboard owns the wording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CaptureReasons {
+    pub recording: Option<&'static str>,
+    pub transcription: Option<&'static str>,
+    pub ai_analysis: Option<&'static str>,
+}
+
+pub fn capture_reasons(cfg: &VoipConfig, org: &OrgSettings, opts: &DialOptions) -> CaptureReasons {
+    // The first thing standing in the way, in the order a customer can act on it: their own
+    // click, then their organisation's setting, then the deployment's.
+    let why = |asked: bool, org_on: bool, deployment_on: bool| -> Option<&'static str> {
+        if !asked {
+            Some("not_requested")
+        } else if !org_on {
+            Some("org_disabled")
+        } else if !deployment_on {
+            Some("deployment_disabled")
+        } else {
+            None
+        }
+    };
+    let transcription = why(
+        opts.transcribe,
+        org.transcription_enabled,
+        cfg.transcription_enabled,
+    );
+    let ai_analysis = match why(opts.ai_analysis, org.ai_analysis_enabled, true) {
+        // Asked for and allowed, but there is nothing to analyse without a transcript.
+        None if transcription.is_some() => Some("needs_transcript"),
+        other => other,
+    };
+    CaptureReasons {
+        recording: why(opts.record, org.recording_enabled, cfg.recording_enabled),
+        transcription,
+        ai_analysis,
+    }
+}
+
 /// Price a call without placing it.
 #[allow(clippy::too_many_arguments)]
 pub fn build_quote(
@@ -718,6 +765,19 @@ pub async fn dial(
     rooms: &crate::rooms::RoomManager,
     live: &session::LiveCalls,
 ) -> Result<CallCreated, VoipError> {
+    // Already dialled under this attempt key? Answer with that call. Checked before the room
+    // exists, so a repeat costs nothing: no phone peer, no hold, no carrier request.
+    if let Some(key) = opts.attempt_key.as_deref() {
+        if let Some(existing) = existing_attempt(pool, org_id, key).await? {
+            tracing::info!(
+                call_id = %existing.call_id,
+                org_id = %org_id,
+                "voip dial repeated under the same attempt key — returning the existing call"
+            );
+            return Ok(existing);
+        }
+    }
+
     // The room exists BEFORE the call rows, and its session id becomes the call's. See
     // `session::PhonePeer::session_id` — the browser caller joins this same room by the
     // ordinary path and files its transcript under the room's id, so a call session with
@@ -787,16 +847,19 @@ pub async fn dial(
     .await?
     .flatten();
 
-    let call_id: Uuid = sqlx::query_scalar(
+    let reasons = capture_reasons(cfg, &world.org, opts);
+    let call_id: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO voip_calls
             (session_id, org_id, user_id, project_id, contact_id, provider, provider_region,
              direction, caller_e164, recipient_e164, recipient_pseudonym, recipient_country,
              source_language, target_language, engine_id, eu_processing_required,
              status, consent_policy, consent_status, estimated_cost_usd,
              quoted_price_per_min, recording_status, transcription_status,
-             ai_analysis_requested)
+             ai_analysis_requested, attempt_key, quote_snapshot,
+             recording_reason, transcription_reason, ai_analysis_reason)
          VALUES ($1, $2, $3, $4, $22, $5, $6, 'outbound', $7, $8, $9, $10, $11, $12, $13, $14,
-                 'created', $15, $16, $17, $18, $19, $20, $21)
+                 'created', $15, $16, $17, $18, $19, $20, $21, $23, $24, $25, $26, $27)
+         ON CONFLICT (org_id, attempt_key) WHERE attempt_key IS NOT NULL DO NOTHING
          RETURNING id",
     )
     .bind(session_id)
@@ -823,8 +886,24 @@ pub async fn dial(
     // transcript is finished — long after this request is gone.
     .bind(intent.ai_analysis)
     .bind(contact_id)
-    .fetch_one(&mut *tx)
+    .bind(opts.attempt_key.as_deref())
+    .bind(quote_snapshot(opts, quote, &world.rate_detail))
+    .bind(reasons.recording)
+    .bind(reasons.transcription)
+    .bind(reasons.ai_analysis)
+    .fetch_optional(&mut *tx)
     .await?;
+    // `None` = a concurrent request with the same attempt key inserted first and the unique
+    // index refused this one. Leave through the existing call; `guard` takes the unused
+    // phone peer back out of the room as this returns.
+    let Some(call_id) = call_id else {
+        drop(tx);
+        let key = opts.attempt_key.as_deref().unwrap_or_default();
+        return match existing_attempt(pool, org_id, key).await? {
+            Some(existing) => Ok(existing),
+            None => Err(VoipError::Refused(FailureReason::ConcurrencyLimit)),
+        };
+    };
 
     // Committing releases the admission lock. The row now exists and counts towards the
     // caps, so the next dial sees it — which is the whole point of doing it here.
@@ -841,7 +920,14 @@ pub async fn dial(
     )
     .await?
     {
-        ReserveOutcome::Held(_) => {}
+        ReserveOutcome::Held(_) => {
+            // Written so the detail can show the hold, and so a repeat dial can return it.
+            sqlx::query("UPDATE voip_calls SET reserved_credits = $2 WHERE id = $1")
+                .bind(call_id)
+                .bind(quote.reserve_credits)
+                .execute(pool)
+                .await?;
+        }
         ReserveOutcome::Insufficient { .. } => {
             crate::metrics::record_voip_reservation_failure();
             fail(pool, call_id, FailureReason::InsufficientCredits).await?;
@@ -909,6 +995,49 @@ pub async fn dial(
             Err(VoipError::Refused(reason))
         }
     }
+}
+
+/// What the customer was shown when they pressed Call, kept on the call.
+fn quote_snapshot(opts: &DialOptions, quote: &Quote, rate: &RateDetail) -> serde_json::Value {
+    serde_json::json!({
+        "engine_id": opts.engine_id,
+        "price_per_minute": quote.price_per_minute.to_string(),
+        "estimated_minutes": quote.estimated_minutes,
+        "reserve_credits": quote.reserve_credits,
+        "rate": {
+            "outcome": format!("{:?}", rate.outcome).to_lowercase(),
+            "stale": rate.outcome == RateOutcome::Stale,
+            "matched_prefix": rate.matched_prefix,
+            "age_secs": rate.age_secs,
+        },
+    })
+}
+
+/// The call already created under `(org, attempt_key)`, if any, in the shape `dial` returns.
+async fn existing_attempt(
+    pool: &Pool,
+    org_id: Uuid,
+    key: &str,
+) -> Result<Option<CallCreated>, sqlx::Error> {
+    let row: Option<(Uuid, Uuid, String, String, Decimal, Option<i32>)> = sqlx::query_as(
+        "SELECT c.id, c.session_id, s.room, c.status, c.quoted_price_per_min, c.reserved_credits
+           FROM voip_calls c JOIN call_sessions s ON s.id = c.session_id
+          WHERE c.org_id = $1 AND c.attempt_key = $2",
+    )
+    .bind(org_id)
+    .bind(key)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(
+        |(call_id, session_id, room, status, price, reserved)| CallCreated {
+            call_id,
+            session_id,
+            room,
+            status: CallState::parse(&status).unwrap_or(CallState::Dialing),
+            reserved_credits: reserved.unwrap_or(0),
+            price_per_minute: price,
+        },
+    ))
 }
 
 async fn fail(pool: &Pool, call_id: Uuid, reason: FailureReason) -> Result<(), sqlx::Error> {
@@ -1068,13 +1197,31 @@ pub async fn warn_on_rate_deck(pool: &Pool, provider: &str, max_age_secs: i64) {
 /// is not one. This puts the real shape in the deployment's own log, read-only and with no
 /// value in it, so the parser that follows is written against evidence.
 pub async fn log_usage_shape(provider: std::sync::Arc<dyn crate::telephony::TelephonyProvider>) {
-    match provider.probe_usage_reports().await {
-        Ok(shape) => tracing::info!(
-            options = ?shape.options,
-            fields = ?shape.fields,
-            "voip usage-report shape (names and types only)"
-        ),
-        Err(e) => tracing::warn!("voip usage-report probe did not answer: {e}"),
+    // Re-asked on a timer until a RECORD has been seen. An account with no traffic answers
+    // with pagination metadata only, which says nothing about a call's cost fields; the shape
+    // that matters appears after the first real call, so a boot-time-only probe would never
+    // see it. Bounded: a day of half-hourly attempts, then it stops asking.
+    for attempt in 0..48u32 {
+        match provider.probe_usage_reports().await {
+            Ok(shape) => {
+                let has_record = shape
+                    .fields
+                    .iter()
+                    .any(|(name, _)| !name.starts_with("meta."));
+                tracing::info!(
+                    options = ?shape.options,
+                    fields = ?shape.fields,
+                    has_record,
+                    attempt,
+                    "voip usage-report shape (names and types only)"
+                );
+                if has_record {
+                    return;
+                }
+            }
+            Err(e) => tracing::warn!("voip usage-report probe did not answer: {e}"),
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(30 * 60)).await;
     }
 }
 
@@ -1439,6 +1586,60 @@ mod tests {
     }
 
     #[test]
+    fn a_capture_that_is_off_says_why_in_the_order_a_customer_can_act_on_it() {
+        let mut c = cfg();
+        let mut org = OrgSettings::default_for_new_org();
+        let mut opts = DialOptions {
+            destination: "+393201234567".into(),
+            source_language: "it".into(),
+            target_language: "en".into(),
+            engine_id: "standard".into(),
+            project_id: None,
+            caller_id: None,
+            record: false,
+            transcribe: false,
+            ai_analysis: false,
+            estimated_minutes: 10,
+            attempt_key: None,
+        };
+
+        // Nothing ticked: the customer's own click is the first reason.
+        let r = capture_reasons(&c, &org, &opts);
+        assert_eq!(r.recording, Some("not_requested"));
+        assert_eq!(r.transcription, Some("not_requested"));
+        assert_eq!(r.ai_analysis, Some("not_requested"));
+
+        // Ticked, but the organisation has it off: that is the next thing in the way.
+        opts.record = true;
+        opts.transcribe = true;
+        opts.ai_analysis = true;
+        org.recording_enabled = false;
+        org.transcription_enabled = false;
+        org.ai_analysis_enabled = false;
+        let r = capture_reasons(&c, &org, &opts);
+        assert_eq!(r.recording, Some("org_disabled"));
+        assert_eq!(r.transcription, Some("org_disabled"));
+        assert_eq!(r.ai_analysis, Some("org_disabled"));
+
+        // Organisation on, deployment off.
+        org.recording_enabled = true;
+        org.transcription_enabled = true;
+        org.ai_analysis_enabled = true;
+        c.recording_enabled = false;
+        c.transcription_enabled = false;
+        let r = capture_reasons(&c, &org, &opts);
+        assert_eq!(r.recording, Some("deployment_disabled"));
+        assert_eq!(r.transcription, Some("deployment_disabled"));
+        // AI is allowed, but with no transcript there is nothing to analyse.
+        assert_eq!(r.ai_analysis, Some("needs_transcript"));
+
+        // Everything on: no reason at all.
+        c.recording_enabled = true;
+        c.transcription_enabled = true;
+        assert_eq!(capture_reasons(&c, &org, &opts), CaptureReasons::default());
+    }
+
+    #[test]
     fn capture_intent_is_an_intersection_never_a_union() {
         let mut c = cfg();
         let mut org = OrgSettings::default_for_new_org();
@@ -1453,6 +1654,7 @@ mod tests {
             transcribe: true,
             ai_analysis: true,
             estimated_minutes: 10,
+            attempt_key: None,
         };
 
         // The org has everything off: asking for it changes nothing.
@@ -1509,6 +1711,7 @@ mod tests {
             transcribe: true,
             ai_analysis: true,
             estimated_minutes: 10,
+            attempt_key: None,
         };
         let i = capture_intent(&c, &org, &opts);
         assert!(i.recording);

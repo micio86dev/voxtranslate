@@ -57,6 +57,10 @@ pub enum MockCommand {
     StopMedia(LegId),
     Play(LegId, PlayRequest),
     Gather(LegId, GatherConfig),
+    /// A prompt that was cut short because the recipient answered.
+    StopPlayback(LegId),
+    /// Keypad digits the operator sent to the far party.
+    SendDtmf(LegId, String),
     StartRecording(LegId, RecordingConfig),
     StopRecording(LegId),
     DeleteRecording(String),
@@ -140,6 +144,11 @@ impl MockTelephonyProvider {
     /// never touched" needs a count it can read, not an absence it has to infer.
     pub fn purchases(&self) -> usize {
         self.lock().purchase_attempts
+    }
+
+    /// How many numbers the carrier currently holds as sold to us (a release removes one).
+    pub fn numbers_held(&self) -> usize {
+        self.lock().sold.len()
     }
 
     pub fn fail_next_purchase(&self, error: ProviderError) {
@@ -533,6 +542,20 @@ impl TelephonyProvider for MockTelephonyProvider {
         self.lock()
             .commands
             .push(MockCommand::Gather(leg.clone(), cfg));
+        Ok(())
+    }
+
+    async fn send_dtmf(&self, leg: &LegId, digits: &str) -> Result<(), ProviderError> {
+        self.lock()
+            .commands
+            .push(MockCommand::SendDtmf(leg.clone(), digits.to_string()));
+        Ok(())
+    }
+
+    async fn stop_playback(&self, leg: &LegId) -> Result<(), ProviderError> {
+        self.lock()
+            .commands
+            .push(MockCommand::StopPlayback(leg.clone()));
         Ok(())
     }
 
@@ -947,6 +970,7 @@ impl TelephonyProvider for MockTelephonyProvider {
             "media_started" => ProviderEventKind::MediaStarted,
             "media_stopped" => ProviderEventKind::MediaStopped,
             "recording_started" => ProviderEventKind::RecordingStarted,
+            "recording_failed" => ProviderEventKind::RecordingFailed,
             "recording_saved" => ProviderEventKind::RecordingSaved {
                 url: parsed.recording_url.clone().unwrap_or_default(),
                 recording_id: parsed.recording_id.clone().filter(|id| !id.is_empty()),
@@ -967,6 +991,7 @@ impl TelephonyProvider for MockTelephonyProvider {
 
         Ok(ProviderEvent {
             provider: MOCK_ID,
+            detail: Default::default(),
             event_id: parsed.event_id,
             leg_id: LegId::new(parsed.leg_id),
             client_state: parsed.client_state,

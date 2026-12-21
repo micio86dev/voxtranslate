@@ -32,9 +32,9 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::{
-    CallLeg, Cdr, DialRequest, DocumentUpload, FieldValue, GatherConfig, GroupStatus, LegId,
-    MediaStreamConfig, MediaTrack, NumberKind, NumberOffer, NumberSearch, NumberStatus, OrderRef,
-    OrderStatus, PlayRequest, ProviderCapabilities, ProviderError, ProviderEvent,
+    CallLeg, Cdr, DialRequest, DocumentUpload, EventDetail, FieldValue, GatherConfig, GroupStatus,
+    LegId, MediaStreamConfig, MediaTrack, NumberKind, NumberOffer, NumberSearch, NumberStatus,
+    OrderRef, OrderStatus, PlayRequest, ProviderCapabilities, ProviderError, ProviderEvent,
     ProviderEventKind, ProviderMetadata, ProviderNumberId, PurchaseRequest, PurchasedNumber,
     RecordingConfig, RecordingDownloadUrl, RequirementGroup, RequirementGroupId, RequirementKind,
     RequirementQuery, RequirementSpec, RequirementsStatus, SipConnection, SubOrderId,
@@ -908,6 +908,10 @@ struct TelnyxPayload {
     #[serde(default)]
     hangup_cause: Option<String>,
     #[serde(default)]
+    sip_hangup_cause: Option<String>,
+    #[serde(default)]
+    hangup_source: Option<String>,
+    #[serde(default)]
     digit: Option<String>,
     #[serde(default)]
     digits: Option<String>,
@@ -1027,6 +1031,7 @@ fn normalise(body: &[u8]) -> Result<ProviderEvent, WebhookError> {
         let kind = parse_number_order_event(&env.data.event_type, &payload);
         return Ok(ProviderEvent {
             provider: TELNYX_ID,
+            detail: Default::default(),
             event_id: env.data.id,
             // No call leg exists for an order event. `apply()` resolves nothing for an
             // empty leg id and writes nothing — the honest no-op design D5 requires; the
@@ -1075,6 +1080,7 @@ fn normalise(body: &[u8]) -> Result<ProviderEvent, WebhookError> {
         },
         "streaming.started" => ProviderEventKind::MediaStarted,
         "streaming.stopped" | "streaming.failed" => ProviderEventKind::MediaStopped,
+        "call.recording.error" => ProviderEventKind::RecordingFailed,
         "call.recording.saved" => ProviderEventKind::RecordingSaved {
             url: first_recording_url(&env.data.payload),
             recording_id: env
@@ -1124,7 +1130,49 @@ fn normalise(body: &[u8]) -> Result<ProviderEvent, WebhookError> {
             .and_then(decode_client_state),
         occurred_at: env.data.occurred_at,
         kind,
+        detail: hangup_detail(&env.data.payload),
     })
+}
+
+/// `send_dtmf` body. Digits are validated by the route before they get here; this only
+/// shapes them. 250 ms per tone is long enough for IVRs to register it and short enough that
+/// a 32-digit extension does not hold the line for ten seconds.
+pub(crate) fn send_dtmf_body(digits: &str) -> serde_json::Value {
+    json!({ "digits": digits, "duration_millis": 250 })
+}
+
+/// Body of a `gather_using_speak` command: the consent prompt and the key it waits for.
+fn gather_using_speak_body(
+    text: &str,
+    language: &str,
+    voice: Option<&str>,
+    cfg: &GatherConfig,
+) -> Value {
+    json!({
+        "payload": text,
+        "payload_type": "text",
+        "language": speak_language(language),
+        "voice": voice.unwrap_or("female"),
+        "valid_digits": cfg.valid_digits,
+        "minimum_digits": 1,
+        "maximum_digits": cfg.max_digits,
+        "timeout_millis": cfg.timeout_secs.saturating_mul(1000),
+    })
+}
+
+/// Hangup facts from a `call.hangup` payload; empty for every other event.
+fn hangup_detail(p: &TelnyxPayload) -> EventDetail {
+    EventDetail {
+        hangup_cause: p.hangup_cause.clone().filter(|c| !c.is_empty()),
+        // Telnyx sends the SIP code as a string ("200"). Anything unparseable is "not
+        // reported", never 0.
+        sip_code: p
+            .sip_hangup_cause
+            .as_deref()
+            .and_then(|c| c.trim().parse::<i32>().ok())
+            .filter(|c| (100..700).contains(c)),
+        hangup_source: p.hangup_source.clone().filter(|c| !c.is_empty()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1291,6 +1339,46 @@ impl TelephonyProvider for TelnyxProvider {
             }),
         )
         .await
+    }
+
+    async fn speak_and_gather(
+        &self,
+        leg: &LegId,
+        speak: PlayRequest,
+        cfg: GatherConfig,
+    ) -> Result<(), ProviderError> {
+        match speak {
+            // One Call Control command: Telnyx stops the speech as soon as the digit lands.
+            PlayRequest::Speak {
+                text,
+                language,
+                voice,
+            } => {
+                self.action(
+                    leg,
+                    "gather_using_speak",
+                    gather_using_speak_body(&text, &language, voice.as_deref(), &cfg),
+                )
+                .await
+            }
+            other => {
+                self.play(leg, other).await?;
+                self.gather(leg, cfg).await
+            }
+        }
+    }
+
+    async fn send_dtmf(&self, leg: &LegId, digits: &str) -> Result<(), ProviderError> {
+        self.action(leg, "send_dtmf", send_dtmf_body(digits)).await
+    }
+
+    async fn stop_playback(&self, leg: &LegId) -> Result<(), ProviderError> {
+        // Nothing playing is not an error worth surfacing: the speech may already have
+        // ended, or `gather_using_speak` already stopped it.
+        if let Err(e) = self.action(leg, "playback_stop", json!({})).await {
+            tracing::debug!(error = %e, "playback_stop had nothing to stop");
+        }
+        Ok(())
     }
 
     async fn start_recording(
@@ -2271,6 +2359,59 @@ mod tests {
             assert_eq!(ev.leg_id, LegId::new("v3:leg-abc"));
             assert_eq!(ev.client_state.as_deref(), Some("call-42"), "{raw}");
         }
+    }
+
+    #[test]
+    fn dtmf_goes_out_as_digits_with_a_short_tone() {
+        let b = send_dtmf_body("1w2#");
+        assert_eq!(b["digits"], "1w2#");
+        assert_eq!(b["duration_millis"], 250);
+    }
+
+    #[test]
+    fn the_consent_prompt_and_its_key_go_out_as_one_command() {
+        let body = gather_using_speak_body(
+            "This call may be recorded. Press 1 to agree.",
+            "en",
+            None,
+            &GatherConfig {
+                valid_digits: "1".into(),
+                max_digits: 1,
+                timeout_secs: 10,
+            },
+        );
+        assert_eq!(
+            body["payload"],
+            "This call may be recorded. Press 1 to agree."
+        );
+        assert_eq!(body["payload_type"], "text");
+        assert_eq!(body["valid_digits"], "1");
+        assert_eq!(body["minimum_digits"], 1);
+        assert_eq!(body["maximum_digits"], 1);
+        assert_eq!(body["timeout_millis"], 10_000);
+        assert_eq!(body["voice"], "female");
+    }
+
+    #[test]
+    fn a_hangup_carries_the_providers_cause_and_sip_code_and_nothing_else_does() {
+        let body = event_body(
+            "call.hangup",
+            json!({"hangup_cause": "normal_clearing", "sip_hangup_cause": "200",
+                   "hangup_source": "callee"}),
+        );
+        let ev = normalise(&body).unwrap();
+        assert_eq!(ev.detail.hangup_cause.as_deref(), Some("normal_clearing"));
+        assert_eq!(ev.detail.sip_code, Some(200));
+        assert_eq!(ev.detail.hangup_source.as_deref(), Some("callee"));
+
+        // Unparseable or out-of-range SIP codes are "not reported", never 0.
+        for bad in ["", "abc", "0", "9999", "-1"] {
+            let b = event_body("call.hangup", json!({"sip_hangup_cause": bad}));
+            assert_eq!(normalise(&b).unwrap().detail.sip_code, None, "{bad:?}");
+        }
+        // No payload fields at all: everything None.
+        let b = event_body("call.hangup", json!({}));
+        assert_eq!(normalise(&b).unwrap().detail, EventDetail::default());
     }
 
     #[test]

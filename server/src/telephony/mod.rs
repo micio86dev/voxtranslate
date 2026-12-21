@@ -296,6 +296,21 @@ pub struct ProviderEvent {
     pub client_state: Option<String>,
     pub occurred_at: DateTime<Utc>,
     pub kind: ProviderEventKind,
+    /// Facts the provider reports alongside the event that are not lifecycle: kept so the
+    /// call detail can say WHY a call ended, instead of only that it did.
+    pub detail: EventDetail,
+}
+
+/// Provider-reported facts about an event. Everything optional: a provider that does not
+/// send a field leaves it `None`, and `None` is rendered as "not reported", never as zero.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EventDetail {
+    /// The provider's own hangup cause, verbatim (`normal_clearing`, `user_busy`, …).
+    pub hangup_cause: Option<String>,
+    /// SIP response code at hangup (200, 486, 603, …).
+    pub sip_code: Option<i32>,
+    /// Who ended the call, as the provider names it (`caller`, `callee`, `unknown`).
+    pub hangup_source: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -320,6 +335,9 @@ pub enum ProviderEventKind {
     MediaStarted,
     MediaStopped,
     RecordingStarted,
+    /// The provider could not record (or could not finish writing the file). The call goes
+    /// on; only the recording is lost, and the customer must be told so.
+    RecordingFailed,
     RecordingSaved {
         /// Where the carrier put it. Operational and reconciliation value only — never
         /// served to a client, because on some carriers this URL is publicly fetchable.
@@ -985,6 +1003,41 @@ pub trait TelephonyProvider: Send + Sync {
 
     /// Ask for DTMF. Digits arrive as [`ProviderEventKind::Dtmf`] webhooks.
     async fn gather(&self, leg: &LegId, cfg: GatherConfig) -> Result<(), ProviderError>;
+
+    /// Speak a prompt AND listen for a key in one command, so the speech ends the instant
+    /// a valid key is pressed.
+    ///
+    /// The default is the two-command sequence (`play` then `gather`), which is correct
+    /// everywhere but lets the announcement talk over the answer on a carrier whose `gather`
+    /// does not interrupt a playback already running — the 2026-12-21 retest: "I pressed 1
+    /// and the message kept going". A provider with a combined command overrides this.
+    async fn speak_and_gather(
+        &self,
+        leg: &LegId,
+        speak: PlayRequest,
+        cfg: GatherConfig,
+    ) -> Result<(), ProviderError> {
+        self.play(leg, speak).await?;
+        self.gather(leg, cfg).await
+    }
+
+    /// Send DTMF tones on a connected leg — the operator's keypad, for the menus and
+    /// extensions a person reached by telephone still asks for ("press 2 for…").
+    /// `Unsupported` for a provider that cannot, so the route can say so instead of
+    /// pretending the digits went out.
+    async fn send_dtmf(&self, _leg: &LegId, _digits: &str) -> Result<(), ProviderError> {
+        Err(ProviderError::Unsupported {
+            operation: "send DTMF tones",
+        })
+    }
+
+    /// Stop whatever is being played into the leg. Idempotent: nothing playing is `Ok`.
+    ///
+    /// Called the moment a consent key arrives, as a belt to the combined command's braces.
+    /// The default is a no-op for a provider that cannot, or need not, stop playback.
+    async fn stop_playback(&self, _leg: &LegId) -> Result<(), ProviderError> {
+        Ok(())
+    }
 
     async fn start_recording(&self, leg: &LegId, cfg: RecordingConfig)
         -> Result<(), ProviderError>;

@@ -49,7 +49,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/business/organizations/{org_id}/voip/calls/{call_id}/recording",
-            get(recording_url),
+            get(recording_url).delete(delete_recording),
         )
         .route(
             "/api/business/organizations/{org_id}/voip/calls/{call_id}/answer",
@@ -58,6 +58,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/business/organizations/{org_id}/voip/calls/{call_id}/hangup",
             post(hangup),
+        )
+        .route(
+            "/api/business/organizations/{org_id}/voip/calls/{call_id}/dtmf",
+            post(send_dtmf),
         )
         .route(
             "/api/business/organizations/{org_id}/voip/calls/{call_id}/video-invite",
@@ -101,6 +105,10 @@ pub fn routes() -> Router<AppState> {
             get(number_mgmt::get_hours)
                 .put(number_mgmt::put_hours)
                 .delete(number_mgmt::clear_hours),
+        )
+        .route(
+            "/api/business/organizations/{org_id}/voip/numbers/{number_id}/renewal",
+            post(number_mgmt::set_renewal),
         )
         .route(
             "/api/business/organizations/{org_id}/voip/numbers/{number_id}/verify",
@@ -315,15 +323,18 @@ pub async fn quote(
         .await
         .map_err(db_err)?;
 
-    let engine_id = body
-        .engine_id
-        .or_else(|| world.org.default_engine_id.clone())
-        .unwrap_or_else(|| state.engines.default().metadata().id.clone());
-    // `resolve_for_phone`, not `resolve`: a client-direct engine (Cartesia/Enhanced) can
-    // never serve a phone leg — see its doc comment — and this quote must price the same
-    // engine `dial` will actually store and use, or the two would drift apart (2026-09-16
-    // incident).
-    let engine = state.engines.resolve_for_phone(Some(&engine_id));
+    // `for_phone`, not `resolve`: a client-direct engine (Cartesia/Enhanced) can never serve
+    // a phone leg, and the quote must price the engine `dial` will store and bill. An engine
+    // the caller NAMED is used as named or refused — never swapped (2026-12-21: "Enhanced"
+    // was quoted, stored and billed as Standard).
+    let chosen = state
+        .engines
+        .for_phone(
+            body.engine_id.as_deref(),
+            world.org.default_engine_id.as_deref(),
+        )
+        .map_err(|e| refuse(StatusCode::BAD_REQUEST, e.code()))?;
+    let engine = chosen.engine.clone();
 
     let opts = DialOptions {
         destination: body.destination.clone(),
@@ -336,8 +347,11 @@ pub async fn quote(
         transcribe: body.transcribe,
         ai_analysis: body.ai_analysis,
         estimated_minutes: body.estimated_minutes.unwrap_or(10),
+        // A quote never dials, so it never needs the key.
+        attempt_key: None,
     };
     let intent = service::capture_intent(cfg, &world.org, &opts);
+    let reasons = service::capture_reasons(cfg, &world.org, &opts);
     let minutes = service::hold_minutes(opts.estimated_minutes, &world.org, cfg);
 
     let subscription_active = crate::business::credits::org_subscription_active(pool, org_id)
@@ -406,6 +420,16 @@ pub async fn quote(
         .await?;
     }
 
+    let presented_caller: Option<String> = resolve_caller_id(
+        pool,
+        org_id,
+        body.caller_id.as_deref(),
+        provider.metadata().default_caller_id.as_deref(),
+    )
+    .await
+    .ok()
+    .map(|e| e.as_str().to_string());
+
     let disclosure = consent::plan(
         world.org.consent_policy,
         intent,
@@ -424,8 +448,26 @@ pub async fn quote(
         "estimated_minutes": q.estimated_minutes,
         "balance_credits": balance,
         "engine_id": engine.metadata().id,
+        // Set when the organisation's stored default tier cannot serve a phone call and the
+        // deployment default is being quoted instead. The dialer says so.
+        "ignored_default_engine": chosen.ignored_default,
+        // Priced from a rate older than the fresh window (+safety margin). Shown, not hidden.
+        "rate_stale": world.rate_detail.outcome == service::RateOutcome::Stale,
+        "rate_age_days": world.rate_detail.age_secs.map(|s| s / 86_400),
         "recording": intent.recording,
         "transcription": intent.transcription,
+        // Per capture, why it is NOT on for this quote (null = it is). The dialer greys the
+        // option and says why instead of letting a ticked box silently do nothing.
+        // The number the recipient's phone will show, resolved by the same rule the dial
+        // uses. Soft: a quote still prices a call whose caller id is unresolved (that is a
+        // setup state the dial refuses), it just has nothing to show. The org's own number,
+        // so nothing private.
+        "caller_id_presented": presented_caller,
+        "capture_blocked": {
+            "recording": reasons.recording,
+            "transcription": reasons.transcription,
+            "ai_analysis": reasons.ai_analysis,
+        },
         "consent_policy": world.org.consent_policy.as_str(),
         "disclosure_language": disclosure.body.map(|_| disclosure.language.clone()),
     }))
@@ -434,8 +476,15 @@ pub async fn quote(
 
 #[derive(Debug, Deserialize)]
 pub struct DiagnosticsQuery {
-    /// The destination to explain, E.164.
+    /// The destination to explain, E.164. A `+` must be sent as `%2B` in a URL; a bare `+`
+    /// reaches the server as a space, and this endpoint accepts that too.
     to: String,
+    /// The tier to price. Absent = the organisation's default.
+    #[serde(default)]
+    engine_id: Option<String>,
+    /// The number to present as caller id. Absent = whatever a call would use.
+    #[serde(default)]
+    caller_id: Option<String>,
 }
 
 /// `GET …/voip/diagnostics?to=+34…` (admin+) — why would a call to this number be refused?
@@ -455,11 +504,30 @@ pub async fn diagnostics(
     let cfg = cfg(&state)?;
     let provider = provider(&state)?;
 
-    let dest = E164::parse(&q.to).map_err(|e| err_response(VoipError::BadNumber(e)))?;
+    // A `+` that was not percent-encoded arrives as a space (`+34…` → ` 34…`). Restoring it
+    // is safe — a destination never legitimately starts with a space — and it removes the
+    // most common reason this endpoint looked broken.
+    let raw_to = if q.to.starts_with(' ') {
+        format!("+{}", q.to.trim_start())
+    } else {
+        q.to.clone()
+    };
+    let dest = E164::parse(&raw_to).map_err(|e| err_response(VoipError::BadNumber(e)))?;
+    // The diagnostics expose carrier rates and routing; who looked is part of the record.
+    // The destination is masked: an audit trail must not become a second address book.
+    crate::business::audit::log_audit_event(
+        pool,
+        org_id,
+        user.user_id,
+        "voip.diagnostics.viewed",
+        "organization",
+        org_id,
+        json!({ "destination": dest.masked() }),
+    );
     let origin = origin_digits(
         pool,
         org_id,
-        None,
+        q.caller_id.as_deref(),
         provider.metadata().default_caller_id.as_deref(),
     )
     .await
@@ -471,6 +539,77 @@ pub async fn diagnostics(
         .await
         .map_err(db_err)?;
     let in_rollout = cfg.beta_org_ids.iter().any(|id| id == &org_id.to_string());
+
+    // What the dialer would quote for this destination and tier — through the SAME gate
+    // `quote` runs, so this panel and the dialer cannot disagree.
+    let (engine_json, quote_json) = match state.engines.for_phone(
+        q.engine_id.as_deref(),
+        world.org.default_engine_id.as_deref(),
+    ) {
+        Err(e) => (
+            json!({"requested": q.engine_id, "error": e.code()}),
+            serde_json::Value::Null,
+        ),
+        Ok(chosen) => {
+            let engine = chosen.engine.clone();
+            let opts = DialOptions {
+                destination: dest.as_str().to_string(),
+                source_language: String::new(),
+                target_language: String::new(),
+                engine_id: engine.metadata().id.clone(),
+                project_id: None,
+                caller_id: None,
+                record: false,
+                transcribe: false,
+                ai_analysis: false,
+                estimated_minutes: 10,
+                attempt_key: None,
+            };
+            let intent = service::capture_intent(cfg, &world.org, &opts);
+            let minutes = service::hold_minutes(opts.estimated_minutes, &world.org, cfg);
+            let quoted = service::check_and_quote(
+                cfg,
+                &world,
+                &dest,
+                engine.metadata(),
+                intent,
+                subscription_active,
+                in_rollout,
+                false,
+                provider.metadata().eu_telephony,
+                minutes,
+            );
+            let quote_json = match quoted {
+                Ok(qt) => json!({
+                    "ok": true,
+                    "price_per_minute": qt.price_per_minute,
+                    "provider_cost_per_minute": qt.cost.total(),
+                    "reserve_credits": qt.reserve_credits,
+                    "estimated_minutes": qt.estimated_minutes,
+                }),
+                Err(e) => json!({"ok": false, "refusal": format!("{e:?}")}),
+            };
+            (
+                json!({
+                    "id": engine.metadata().id,
+                    "ignored_default": chosen.ignored_default,
+                }),
+                quote_json,
+            )
+        }
+    };
+    // The number a call would present, or the reason none could be.
+    let caller = match resolve_caller_id(
+        pool,
+        org_id,
+        q.caller_id.as_deref(),
+        provider.metadata().default_caller_id.as_deref(),
+    )
+    .await
+    {
+        Ok(n) => json!({"resolved": n.masked(), "ok": true}),
+        Err(_) => json!({"resolved": null, "ok": false}),
+    };
 
     let ctx = service::dial_context(
         &dest,
@@ -517,6 +656,14 @@ pub async fn diagnostics(
         "destination": dest.masked(),
         "country": dest.region(),
         "number_type": number_type,
+        "provider": {
+            "id": provider.metadata().id,
+            "region": provider.metadata().region,
+            "eu_telephony": provider.metadata().eu_telephony,
+        },
+        "engine": engine_json,
+        "quote": quote_json,
+        "caller_id": caller,
         "permission": {
             "allowed": permission.is_ok(),
             "reason": permission.err().map(|r| r.as_str()),
@@ -564,6 +711,10 @@ pub struct DialBody {
     ai_analysis: bool,
     #[serde(default)]
     estimated_minutes: Option<i32>,
+    /// One key per click of "Call"; a repeat returns the existing call. 8-100 printable
+    /// ASCII characters.
+    #[serde(default)]
+    attempt_key: Option<String>,
 }
 
 /// `POST …/voip/calls` — place a call.
@@ -577,6 +728,14 @@ pub async fn dial(
     require_role(pool, org_id, user.user_id, MEMBER).await?;
     let cfg = cfg(&state)?;
     let provider = provider(&state)?;
+
+    // The key is client-supplied and stored: bounded, and printable ASCII only.
+    if let Some(k) = body.attempt_key.as_deref() {
+        let ok = (8..=100).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_graphic());
+        if !ok {
+            return Err(refuse(StatusCode::BAD_REQUEST, "bad_attempt_key"));
+        }
+    }
 
     let dest = E164::parse(&body.destination).map_err(|e| err_response(VoipError::BadNumber(e)))?;
 
@@ -594,16 +753,15 @@ pub async fn dial(
 
     check_project(pool, org_id, world.org.require_project, body.project_id).await?;
 
-    let engine_id = body
-        .engine_id
-        .clone()
-        .or_else(|| world.org.default_engine_id.clone())
-        .unwrap_or_else(|| state.engines.default().metadata().id.clone());
-    // `resolve_for_phone`, not `resolve` — see the comment in `quote` above. This is the
-    // engine written to `voip_calls.engine_id` and opened by `run_leg`, so it must never
-    // be a client-direct one (2026-09-16 incident: it was, and the call hung up on
-    // connect).
-    let engine = state.engines.resolve_for_phone(Some(&engine_id));
+    // Same rule as `quote`: used as named, or refused. See `EngineRegistry::for_phone`.
+    let chosen = state
+        .engines
+        .for_phone(
+            body.engine_id.as_deref(),
+            world.org.default_engine_id.as_deref(),
+        )
+        .map_err(|e| refuse(StatusCode::BAD_REQUEST, e.code()))?;
+    let engine = chosen.engine.clone();
 
     // Caller id must be a number this org owns and that the provider has verified.
     // Anything else would be caller-id spoofing, which is illegal in most of our markets
@@ -627,6 +785,7 @@ pub async fn dial(
         transcribe: body.transcribe,
         ai_analysis: body.ai_analysis,
         estimated_minutes: body.estimated_minutes.unwrap_or(10),
+        attempt_key: body.attempt_key.clone(),
     };
     let intent = service::capture_intent(cfg, &world.org, &opts);
     let minutes = service::hold_minutes(opts.estimated_minutes, &world.org, cfg);
@@ -686,6 +845,21 @@ pub async fn dial(
     )
     .await
     .map_err(err_response)?;
+
+    // One structured line per call placed, with everything an on-call needs to answer
+    // "which call was that and what was it priced from" without touching the database.
+    // The destination is the pseudonym and the prefix, never the number.
+    tracing::info!(
+        call_id = %created.call_id,
+        org_id = %org_id,
+        engine_id = %opts.engine_id,
+        country = %dest.region(),
+        recipient = %dest.pseudonym(&cfg.pseudonym_key),
+        price_per_minute = %created.price_per_minute,
+        reserved_credits = created.reserved_credits,
+        attempt_key_present = opts.attempt_key.is_some(),
+        "voip call placed"
+    );
 
     crate::business::audit::log_audit_event(
         pool,
@@ -903,9 +1077,35 @@ struct CallDetailRow {
     target_language: String,
     engine_id: String,
     started_at: DateTime<Utc>,
+    answered_at: Option<DateTime<Utc>>,
     ended_at: Option<DateTime<Utc>>,
     duration_seconds: Option<i32>,
     credits_consumed: i32,
+    /// The number the call was placed FROM — the one the recipient saw.
+    caller_e164: Option<String>,
+    /// Credits held when the call was placed. `None` for calls that predate the column.
+    reserved_credits: Option<i32>,
+    /// Why the provider says it ended, verbatim (`normal_clearing`, `user_busy`, …) and the
+    /// SIP code. `None` = not reported, which is not the same as a clean hangup.
+    hangup_cause: Option<String>,
+    sip_code: Option<i32>,
+    /// How consent was given (`dtmf`, `announcement`, …); `None` when the call predates it.
+    consent_method: Option<String>,
+    /// What the customer was shown at dial time: tier, matched prefix, rate age, stale flag,
+    /// price per minute. The detail reads THIS, so estimate and detail cannot disagree.
+    quote_snapshot: Option<serde_json::Value>,
+    /// The carrier's leg ids, for a support conversation with the provider.
+    provider_leg_ids: Vec<String>,
+    /// Why each capture is NOT happening (`not_requested`, `org_disabled`,
+    /// `deployment_disabled`, `needs_transcript`), or null when it is. Lets the detail page
+    /// explain an absent recording instead of hiding the section.
+    recording_reason: Option<String>,
+    transcription_reason: Option<String>,
+    ai_analysis_reason: Option<String>,
+    /// The analysis job's own state, so a failure is visible and bounded.
+    ai_analysis_attempts: i32,
+    ai_analysis_error: Option<String>,
+    recording_error: Option<String>,
     quoted_price_per_min: Option<Decimal>,
     /// `"pending"` until the provider rates the leg, then `"final"`.
     ///
@@ -961,7 +1161,11 @@ pub async fn detail(
                 CASE WHEN c.status NOT IN ('completed', 'failed') THEN s.room END AS room,
                 c.status, c.failure_reason, c.direction, c.recipient_e164,
                 c.recipient_country, c.source_language, c.target_language, c.engine_id,
-                c.started_at, c.ended_at, c.duration_seconds, c.credits_consumed,
+                c.started_at, c.answered_at, c.ended_at, c.duration_seconds, c.credits_consumed,
+                c.caller_e164, c.reserved_credits, c.hangup_cause, c.sip_code,
+                c.consent_method, c.quote_snapshot, c.provider_leg_ids,
+                c.recording_reason, c.transcription_reason, c.ai_analysis_reason,
+                c.ai_analysis_attempts, c.ai_analysis_error, c.recording_error,
                 c.quoted_price_per_min,
                 CASE WHEN c.actual_provider_cost_usd IS NULL THEN 'pending' ELSE 'final' END
                     AS cost_status,
@@ -1046,11 +1250,24 @@ pub async fn recording_url(
     };
 
     match telephony.recording_download_url(&recording_id).await {
-        Ok(Some(dl)) => Ok(Json(json!({
-            "url": dl.url,
-            "expires_at": dl.expires_at.to_rfc3339(),
-        }))
-        .into_response()),
+        Ok(Some(dl)) => {
+            // Listening to a recorded conversation is itself an auditable act: who, which
+            // call, when. The URL is never logged.
+            crate::business::audit::log_audit_event(
+                pool,
+                org_id,
+                user.user_id,
+                "voip.recording.played",
+                "voip_call",
+                call_id,
+                json!({}),
+            );
+            Ok(Json(json!({
+                "url": dl.url,
+                "expires_at": dl.expires_at.to_rfc3339(),
+            }))
+            .into_response())
+        }
         // The provider has nothing to hand out (purged there, or no link yet) — same
         // refusal as "not saved" above; the caller cannot tell these apart and does not
         // need to.
@@ -1060,6 +1277,63 @@ pub async fn recording_url(
             Err(refuse(StatusCode::BAD_GATEWAY, "recording_unavailable"))
         }
     }
+}
+
+/// `DELETE …/voip/calls/{id}/recording` (admin+) — erase a call's recording now.
+///
+/// Bytes first, pointer second, exactly as the retention sweep does: the carrier's copy is
+/// deleted before the handle is forgotten, so a failed delete leaves the handle in place to
+/// retry rather than stranding audio nobody can name. The call, its transcript and its
+/// billing are untouched — only the audio goes.
+pub async fn delete_recording(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((org_id, call_id)): Path<(Uuid, Uuid)>,
+) -> Result<Response, Response> {
+    let pool = require_pool(&state)?;
+    require_role(pool, org_id, user.user_id, ADMIN).await?;
+    let telephony = provider(&state)?;
+
+    let row: Option<(Option<String>,)> = sqlx::query_as(
+        "SELECT provider_recording_id FROM voip_calls WHERE id = $1 AND org_id = $2",
+    )
+    .bind(call_id)
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(db_err)?;
+    let Some((handle,)) = row else {
+        return Err(not_found("call not found"));
+    };
+    let Some(handle) = handle else {
+        return Err(refuse(StatusCode::NOT_FOUND, "recording_unavailable"));
+    };
+
+    if let Err(e) = telephony.delete_recording(&handle).await {
+        tracing::error!(%call_id, error = %e, "recording delete failed at the provider");
+        return Err(refuse(StatusCode::BAD_GATEWAY, "recording_delete_failed"));
+    }
+    sqlx::query(
+        "UPDATE voip_calls
+            SET recording_status = 'deleted', provider_recording_id = NULL,
+                provider_recording_url = NULL, updated_at = now()
+          WHERE id = $1",
+    )
+    .bind(call_id)
+    .execute(pool)
+    .await
+    .map_err(db_err)?;
+
+    crate::business::audit::log_audit_event(
+        pool,
+        org_id,
+        user.user_id,
+        "voip.recording.deleted",
+        "voip_call",
+        call_id,
+        json!({}),
+    );
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 #[derive(Debug, Serialize, FromRow)]
@@ -1081,6 +1355,8 @@ struct NumberRow {
     /// never today's. Our own cost and the markup stay on the server.
     customer_monthly_usd: Option<Decimal>,
     next_renewal_at: Option<DateTime<Utc>>,
+    /// The customer chose not to renew: the line ends at `next_renewal_at`.
+    cancel_at_period_end: bool,
 }
 
 /// `GET …/voip/numbers` — the organisation's own telephone numbers (spec 0112 R3).
@@ -1118,7 +1394,7 @@ pub async fn numbers(
     let rows: Vec<NumberRow> = sqlx::query_as(
         "SELECT id, e164, country, label, is_default, inbound_enabled, outbound_enabled,
                 verification_status, status, status_reason, regulatory_requirement,
-                customer_monthly_usd, next_renewal_at
+                customer_monthly_usd, next_renewal_at, cancel_at_period_end
          FROM voip_numbers
          WHERE org_id = $1 AND ($2 OR status <> 'released')
          ORDER BY is_default DESC, created_at",
@@ -1146,13 +1422,19 @@ pub async fn answer_inbound(
     let pool = require_pool(&state)?;
     require_role(pool, org_id, user.user_id, MEMBER).await?;
 
-    let room: Option<Option<String>> = sqlx::query_scalar(
+    let provider = provider(&state)?;
+    let claimed: Option<(Option<String>, Vec<String>)> = sqlx::query_as(
         "UPDATE voip_calls c
             SET answered_by = $3, ring_deadline_at = NULL, user_id = $3, updated_at = now()
           FROM call_sessions s
           WHERE c.id = $1 AND c.org_id = $2 AND c.session_id = s.id
             AND c.direction = 'inbound' AND c.answered_by IS NULL
-          RETURNING s.room",
+            -- Once the ring window has been given up on (`missed`) the call belongs to the
+            -- sweep: either hung up or taking a message. Claiming it then would race the
+            -- sweep's hangup, and a recording nobody stops.
+            AND c.missed = FALSE
+            AND c.status NOT IN ('completed', 'failed')
+          RETURNING s.room, c.provider_leg_ids",
     )
     .bind(call_id)
     .bind(org_id)
@@ -1161,12 +1443,73 @@ pub async fn answer_inbound(
     .await
     .map_err(db_err)?;
 
-    match room {
-        // Somebody else already took it, or it is over. Not an error — two colleagues
-        // reaching for the same ringing call is the normal case, not a fault.
-        None => Err(refuse(StatusCode::CONFLICT, "already_answered")),
-        Some(room) => Ok(Json(json!({ "room": room })).into_response()),
+    // Somebody else already took it, or it is over. Not an error — two colleagues reaching
+    // for the same ringing call is the normal case, not a fault.
+    let Some((room, legs)) = claimed else {
+        return Err(refuse(StatusCode::CONFLICT, "already_answered"));
+    };
+
+    // The carrier line is answered only now, by the person who picked up: until this point
+    // the caller has heard ringing and nobody has been billed for a connected call.
+    for leg in &legs {
+        let leg_id = crate::telephony::LegId::new(leg.clone());
+        if let Err(e) = provider.answer(&leg_id).await {
+            // The caller may have hung up while it rang, or the carrier refused. Give the
+            // claim back so the sweep still sees an unanswered call and closes it, rather
+            // than leaving a call recorded as picked up that was never connected.
+            tracing::warn!(call = %call_id, "inbound answer failed: {e:?}");
+            if let Err(re) = sqlx::query(
+                "UPDATE voip_calls
+                    SET answered_by = NULL, user_id = NULL,
+                        ring_deadline_at = now() + interval '5 seconds'
+                  WHERE id = $1 AND org_id = $2",
+            )
+            .bind(call_id)
+            .bind(org_id)
+            .execute(pool)
+            .await
+            {
+                // Without this the call has an answerer and no line: nothing would ever
+                // close it. Loud, because only a human can untangle it.
+                tracing::error!(call = %call_id, "could not release the claim after a failed answer: {re}");
+            }
+            return Err(refuse(StatusCode::BAD_GATEWAY, "answer_failed"));
+        }
     }
+
+    // Tell the caller what this call is, now that it is connected: the same notice an
+    // outbound recipient hears. Best effort — the conversation does not wait on it, and a
+    // failed announcement already means capture is not started (`Delivery::NotAnnounced`).
+    if let Ok(Some(row)) = crate::voip::disclosure::load(pool, call_id).await {
+        let plan = row.plan();
+        for leg in &legs {
+            let leg_id = crate::telephony::LegId::new(leg.clone());
+            if let Err(e) = crate::voip::disclosure::deliver(
+                pool,
+                provider,
+                call_id,
+                &leg_id,
+                &plan,
+                crate::voip::consent::RefusedAction::ContinueUnrecorded,
+            )
+            .await
+            {
+                tracing::warn!(call = %call_id, "inbound disclosure failed: {e}");
+            }
+        }
+    }
+
+    crate::business::audit::log_audit_event(
+        pool,
+        org_id,
+        user.user_id,
+        "voip.call.answered",
+        "voip_call",
+        call_id,
+        json!({ "direction": "inbound" }),
+    );
+
+    Ok(Json(json!({ "room": room })).into_response())
 }
 
 /// `POST …/voip/calls/{id}/hangup`.
@@ -1202,9 +1545,98 @@ pub async fn hangup(
         let _ = provider.hangup(&crate::telephony::LegId::new(leg)).await;
     }
 
+    crate::business::audit::log_audit_event(
+        pool,
+        org_id,
+        user.user_id,
+        "voip.call.hangup_requested",
+        "voip_call",
+        call_id,
+        json!({}),
+    );
+
     // The authoritative state change comes from the hangup webhook. Marking it here would
     // race the provider and could settle a call that is still connected.
     Ok(Json(json!({ "requested": true })).into_response())
+}
+
+#[derive(Deserialize)]
+pub struct DtmfBody {
+    digits: String,
+}
+
+/// `POST …/voip/calls/{id}/dtmf` — the operator's keypad.
+///
+/// Only the call's own member (or an admin), only while the far party is connected, and only
+/// the characters a keypad has (`0-9 * # A-D`, plus `w` for a half-second pause) — never a
+/// free-form string handed to the carrier. Capped at 32 so one request cannot hold a line.
+pub async fn send_dtmf(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((org_id, call_id)): Path<(Uuid, Uuid)>,
+    Json(body): Json<DtmfBody>,
+) -> Result<Response, Response> {
+    let pool = require_pool(&state)?;
+    let role = require_role(pool, org_id, user.user_id, MEMBER).await?;
+    let is_admin = matches!(role.as_str(), "admin" | "owner");
+    let provider = provider(&state)?;
+
+    let digits = body.digits.trim().to_string();
+    if digits.is_empty()
+        || digits.len() > 32
+        || !digits
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '*' | '#' | 'A'..='D' | 'w'))
+    {
+        return Err(refuse(StatusCode::BAD_REQUEST, "bad_dtmf"));
+    }
+
+    let row: Option<(String, Vec<String>)> = sqlx::query_as(
+        "SELECT status, provider_leg_ids FROM voip_calls
+         WHERE id = $1 AND org_id = $2 AND ($3 OR user_id = $4)",
+    )
+    .bind(call_id)
+    .bind(org_id)
+    .bind(is_admin)
+    .bind(user.user_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(db_err)?;
+    let Some((status, legs)) = row else {
+        return Err(not_found("call not found"));
+    };
+    if !matches!(status.as_str(), "answered" | "bridged") {
+        return Err(refuse(StatusCode::CONFLICT, "call_not_connected"));
+    }
+
+    for leg in legs {
+        match provider
+            .send_dtmf(&crate::telephony::LegId::new(leg), &digits)
+            .await
+        {
+            Ok(()) => {}
+            Err(crate::telephony::ProviderError::Unsupported { .. }) => {
+                return Err(refuse(StatusCode::NOT_IMPLEMENTED, "dtmf_unsupported"));
+            }
+            Err(e) => {
+                tracing::error!(%call_id, error = %e, "sending DTMF failed");
+                return Err(refuse(StatusCode::BAD_GATEWAY, "dtmf_failed"));
+            }
+        }
+    }
+    // The digits are not logged: they can be a PIN.
+    tracing::info!(%call_id, count = digits.len(), "operator sent DTMF");
+    // That keys were pressed, never WHICH: digits can be a PIN or a card number.
+    crate::business::audit::log_audit_event(
+        pool,
+        org_id,
+        user.user_id,
+        "voip.call.dtmf_sent",
+        "voip_call",
+        call_id,
+        json!({ "count": digits.chars().count() }),
+    );
+    Ok(Json(json!({ "sent": true })).into_response())
 }
 
 /// `GET …/voip/settings` (member) and `PUT` (admin).
@@ -1218,6 +1650,16 @@ pub async fn get_settings(
     let s = service::load_org_settings(pool, org_id)
         .await
         .map_err(db_err)?;
+    // `None` and `0` both mean "keep until an admin deletes it": the purge only acts on a
+    // positive number of days.
+    let retention: Option<i32> = sqlx::query_scalar(
+        "SELECT recording_retention_days FROM voip_org_settings WHERE org_id = $1",
+    )
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(db_err)?
+    .flatten();
     Ok(Json(json!({
         "enabled": s.policy.enabled,
         "home_country": s.home_country,
@@ -1234,6 +1676,7 @@ pub async fn get_settings(
         "max_concurrent_per_org": s.policy.max_concurrent_per_org,
         "default_engine_id": s.default_engine_id,
         "require_project": s.require_project,
+        "recording_retention_days": retention,
     }))
     .into_response())
 }
@@ -1272,6 +1715,10 @@ pub struct SettingsBody {
     default_engine_id: Option<String>,
     #[serde(default)]
     require_project: bool,
+    /// How long a call recording is kept. Omitted = unchanged; `0` = keep until deleted by
+    /// hand; otherwise 1..=3650 days, after which the retention sweep purges it.
+    #[serde(default)]
+    recording_retention_days: Option<i32>,
 }
 
 fn yes() -> bool {
@@ -1300,6 +1747,29 @@ pub async fn put_settings(
         ));
     }
 
+    // The org's default tier is what a call uses when the dialer names none. Storing one a
+    // phone call cannot run (voice cloning is meetings-only) would only be set aside later;
+    // refuse it where the admin can see why.
+    //
+    // Only a CHANGE is checked. An org may already hold a default stored before this rule
+    // existed; resending it unchanged on an unrelated save must not lock the admin out of
+    // every setting. Dialing sets such a default aside (see `for_phone`) rather than using it.
+    if let Some(id) = body.default_engine_id.as_deref().filter(|i| !i.is_empty()) {
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT default_engine_id FROM voip_org_settings WHERE org_id = $1")
+                .bind(org_id)
+                .fetch_optional(pool)
+                .await
+                .map_err(db_err)?
+                .flatten();
+        if stored.as_deref() != Some(id) {
+            state
+                .engines
+                .for_phone(Some(id), None)
+                .map_err(|e| refuse(StatusCode::BAD_REQUEST, e.code()))?;
+        }
+    }
+
     let countries_ok = |list: &[String]| {
         list.iter()
             .all(|c| c.len() == 2 && c.chars().all(|ch| ch.is_ascii_alphabetic()))
@@ -1324,15 +1794,23 @@ pub async fn put_settings(
         .map(|c| c.to_uppercase())
         .collect();
 
+    if body
+        .recording_retention_days
+        .is_some_and(|d| !(0..=3650).contains(&d))
+    {
+        return Err(refuse(StatusCode::BAD_REQUEST, "bad_retention"));
+    }
+
     sqlx::query(
         "INSERT INTO voip_org_settings
             (org_id, enabled, home_country, allowed_countries, blocked_countries,
              allow_international, consent_policy, consent_refused_action, recording_enabled,
              transcription_enabled, ai_analysis_enabled, max_call_minutes,
              max_concurrent_per_user, max_concurrent_per_org, default_engine_id,
-             require_project)
+             require_project, recording_retention_days)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,
-                 COALESCE($12, 60), COALESCE($13, 2), COALESCE($14, 10), $15, $16)
+                 COALESCE($12, 60), COALESCE($13, 2), COALESCE($14, 10), $15, $16,
+                 COALESCE($17, 90))
          ON CONFLICT (org_id) DO UPDATE SET
             enabled = EXCLUDED.enabled,
             home_country = EXCLUDED.home_country,
@@ -1349,6 +1827,7 @@ pub async fn put_settings(
             max_concurrent_per_org = EXCLUDED.max_concurrent_per_org,
             default_engine_id = EXCLUDED.default_engine_id,
             require_project = EXCLUDED.require_project,
+            recording_retention_days = COALESCE($17, voip_org_settings.recording_retention_days),
             updated_at = now()",
     )
     .bind(org_id)
@@ -1374,6 +1853,7 @@ pub async fn put_settings(
     .bind(body.max_concurrent_per_org)
     .bind(body.default_engine_id.as_deref())
     .bind(body.require_project)
+    .bind(body.recording_retention_days)
     .execute(pool)
     .await
     .map_err(db_err)?;
@@ -1390,6 +1870,7 @@ pub async fn put_settings(
             "recording_enabled": body.recording_enabled,
             "transcription_enabled": body.transcription_enabled,
             "consent_policy": policy.as_str(),
+            "recording_retention_days": body.recording_retention_days,
         }),
     );
 

@@ -299,6 +299,25 @@ which is worse than admitting the number is not in yet. Closing it requires a li
 to confirm the usage-report endpoint's shape, and is the main credential-dependent item
 outstanding.
 
+## 7b. Diagnostics endpoint (no call, no cost)
+
+Before a real test call, ask the server what it would do:
+
+```
+GET /api/business/organizations/{org}/voip/diagnostics?to=%2B34XXXXXXXXX&engine_id=<tier>
+Authorization: Bearer <admin or owner token>
+```
+
+- `to` MUST be percent-encoded: `+` is `%2B`. A bare `+` arrives as a space (the server
+  restores it, but do not rely on that).
+- Admin or owner of the organisation only; a non-member gets 404.
+- It reports the normalised destination, the matched prefix, the origination used, the
+  stored carrier rate and its age, the customer price per minute for the chosen tier, the
+  caller id it would present, and the credit hold it would take. Viewing it is audited
+  (`voip.diagnostics.viewed`, destination masked).
+- A tier that cannot carry phone audio (client-direct engines such as Enhanced) is refused,
+  never substituted.
+
 ## 8. Rollback
 
 1. **Immediate, and does not touch live calls:** set `enabled = false` on the

@@ -92,17 +92,30 @@ pub async fn deliver(
         });
     }
 
-    if let Err(e) = provider
-        .play(
-            leg,
-            PlayRequest::Speak {
-                text: ann.text.clone(),
-                language: ann.language.clone(),
-                voice: None,
-            },
-        )
-        .await
-    {
+    let speak = PlayRequest::Speak {
+        text: ann.text.clone(),
+        language: ann.language.clone(),
+        voice: None,
+    };
+    // With a gate, the prompt and the key it waits for are ONE command: the speech stops
+    // the instant a valid key is pressed. Two separate commands let the announcement keep
+    // talking over the answer (2026-12-21: "I pressed 1 and it kept going").
+    let sent = if disclosure.gate.is_some() {
+        provider
+            .speak_and_gather(
+                leg,
+                speak,
+                GatherConfig {
+                    valid_digits: ACCEPT_DIGITS.to_string(),
+                    max_digits: 1,
+                    timeout_secs: GATHER_TIMEOUT_SECS,
+                },
+            )
+            .await
+    } else {
+        provider.play(leg, speak).await
+    };
+    if let Err(e) = sent {
         crate::metrics::record_voip_provider_error();
         tracing::error!(%call_id, error = %e, "consent announcement failed to play");
         return Ok(Delivery::NotAnnounced {
@@ -138,26 +151,6 @@ pub async fn deliver(
         return Ok(Delivery::Announced {
             language: ann.language,
             fell_back: ann.fell_back,
-        });
-    }
-
-    if let Err(e) = provider
-        .gather(
-            leg,
-            GatherConfig {
-                valid_digits: ACCEPT_DIGITS.to_string(),
-                max_digits: 1,
-                timeout_secs: GATHER_TIMEOUT_SECS,
-            },
-        )
-        .await
-    {
-        crate::metrics::record_voip_provider_error();
-        tracing::error!(%call_id, error = %e, "consent gate could not be opened");
-        // Announced but ungated: the recipient was told, and nobody can answer. Pending is
-        // the honest status, and pending does not permit capture.
-        return Ok(Delivery::NotAnnounced {
-            reason: "gather_failed",
         });
     }
 
@@ -249,10 +242,16 @@ pub async fn on_dtmf(
         return Ok(None);
     }
 
+    // Whatever was being said is over: the recipient has answered. Done before anything
+    // that can fail or wait, so the announcement stops as close to the keypress as the
+    // provider allows. Best effort — the combined command usually stopped it already.
+    let _ = provider.stop_playback(leg).await;
+
     let status = consent::on_digit(digit, ACCEPT_DIGITS);
     let updated = sqlx::query(
         "UPDATE voip_calls
-         SET consent_status = $2, consent_received_at = now(), updated_at = now()
+         SET consent_status = $2, consent_received_at = now(), consent_method = 'dtmf',
+             updated_at = now()
          WHERE id = $1 AND consent_status = 'pending'
          RETURNING id",
     )
@@ -307,7 +306,8 @@ pub async fn time_out_pending_consent(
 
         let updated = sqlx::query(
             "UPDATE voip_calls
-             SET consent_status = 'timeout', consent_received_at = now(), updated_at = now()
+             SET consent_status = 'timeout', consent_received_at = now(),
+                 consent_method = 'timeout', updated_at = now()
              WHERE id = $1 AND consent_status = 'pending'
              RETURNING id",
         )

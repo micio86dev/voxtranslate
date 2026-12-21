@@ -262,6 +262,32 @@ pub struct EngineRegistry {
     default_id: String,
 }
 
+/// The engine chosen for a phone leg (see [`EngineRegistry::for_phone`]).
+pub struct PhoneEngine {
+    pub engine: Arc<dyn TranslationEngine>,
+    /// An organisation default that could not serve a phone call and was set aside.
+    pub ignored_default: Option<String>,
+}
+
+/// Why a named engine cannot serve a phone leg.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhoneEngineError {
+    /// Not a registered engine.
+    Unknown,
+    /// Client-direct (voice cloning): it runs in a browser a phone call does not have.
+    NotPhoneCapable,
+}
+
+impl PhoneEngineError {
+    /// Stable machine code for the API.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Unknown => "engine_not_available",
+            Self::NotPhoneCapable => "engine_not_available_on_phone",
+        }
+    }
+}
+
 impl EngineRegistry {
     /// Create an empty registry whose [`resolve`](Self::resolve) /
     /// [`default`](Self::default) fall back to `default_id` (which must be
@@ -300,37 +326,59 @@ impl EngineRegistry {
             .unwrap_or_else(|| self.default())
     }
 
-    /// [`resolve`](Self::resolve), refusing a **client-direct** engine.
+    /// The engine a phone leg will run on, or why it cannot be the one asked for.
     ///
     /// A client-direct tier (Cartesia "Enhanced" today; `capabilities.client_direct`) runs
     /// its provider in the caller's own BROWSER and the server never opens a session for
-    /// it — see `engine::cartesia`'s module docs. A phone leg has no browser at all, so
-    /// there is nothing there to run the client-direct half of the pipeline against.
+    /// it — see `engine::cartesia`'s module docs. A phone leg has no browser at all.
     ///
-    /// Production (2026-09-16): naming one anyway — via `?engine_id=cartesia` or an org's
-    /// `default_engine_id` — resolved fine, was stored as the call's `engine_id` and priced
-    /// as if it would serve the call, and then hung up the instant the recipient granted
-    /// consent (`voip::session::open_engine_session` is the runtime half of this same
-    /// fix). Both `routes::quote` and `routes::dial` resolve through this one method so
-    /// the stored engine and the quoted price can never point at a tier the call cannot
-    /// use.
-    pub fn resolve_for_phone(&self, id: Option<&str>) -> Arc<dyn TranslationEngine> {
-        let engine = self.resolve(id);
-        if engine.metadata().capabilities.client_direct {
-            let fallback = self.default();
-            // Loud on purpose: this is the exact substitution that was silent in the
-            // 2026-09-16 incident. A caller with call/org context (routes.rs has none yet
-            // at this point — the call row doesn't exist until after dial resolves its
-            // engine) can still find the corresponding request in the surrounding logs.
-            tracing::warn!(
-                requested_engine = %engine.metadata().id,
-                substituted_engine = %fallback.metadata().id,
-                "a client-direct engine cannot serve a phone leg; substituting the default engine"
-            );
-            fallback
-        } else {
-            engine
+    /// **No silent substitution.** The previous `resolve_for_phone` swapped such an engine
+    /// for the default and said nothing to the customer: they chose "Enhanced", were quoted
+    /// and billed for Standard, and the detail page showed Standard (2026-12-21 production
+    /// retest). So an engine the caller NAMED is either used as named or refused with a
+    /// reason; the only fallback left is for an org's stored *default*, which the caller
+    /// never chose for this call — and that one is reported back in `ignored_default`.
+    pub fn for_phone(
+        &self,
+        requested: Option<&str>,
+        org_default: Option<&str>,
+    ) -> Result<PhoneEngine, PhoneEngineError> {
+        if let Some(id) = requested.filter(|i| !i.is_empty()) {
+            let engine = self.get(id).ok_or(PhoneEngineError::Unknown)?;
+            if engine.metadata().capabilities.client_direct {
+                return Err(PhoneEngineError::NotPhoneCapable);
+            }
+            return Ok(PhoneEngine {
+                engine,
+                ignored_default: None,
+            });
         }
+        if let Some(id) = org_default.filter(|i| !i.is_empty()) {
+            match self.get(id) {
+                Some(e) if !e.metadata().capabilities.client_direct => {
+                    return Ok(PhoneEngine {
+                        engine: e,
+                        ignored_default: None,
+                    })
+                }
+                // Unknown or meeting-only: the org's default cannot serve a call, so the
+                // deployment default does, and the caller is told.
+                _ => {
+                    tracing::warn!(
+                        org_default = %id,
+                        "an organisation default engine cannot serve a phone leg; using the deployment default"
+                    );
+                    return Ok(PhoneEngine {
+                        engine: self.default(),
+                        ignored_default: Some(id.to_string()),
+                    });
+                }
+            }
+        }
+        Ok(PhoneEngine {
+            engine: self.default(),
+            ignored_default: None,
+        })
     }
 
     /// All registered engines.
@@ -627,47 +675,48 @@ mod tests {
     }
 
     #[test]
-    fn resolve_for_phone_refuses_a_client_direct_engine() {
-        // Production (2026-09-16): a phone leg's stored engine was Cartesia (Enhanced),
-        // the only `client_direct` tier — its provider runs in the CALLER's browser, and
-        // a telephone leg has no browser at all. `resolve()` alone happily returned it,
-        // so the id ended up on `voip_calls.engine_id` and `run_leg` opened a session on
-        // an engine that always answers `Failed` (see `engine::cartesia`'s module docs),
-        // hanging the call up the instant consent was granted. `resolve_for_phone` is the
-        // one place both the quote and dial handlers go through so the stored engine and
-        // the quoted price can never point at a tier a phone call cannot use.
+    fn a_phone_leg_uses_the_named_engine_or_is_refused_never_swapped() {
+        // 2026-09-16 the phone leg's engine was Cartesia (Enhanced), the only
+        // `client_direct` tier, and the call hung up on connect. The fix swapped it for
+        // Standard silently, which on 2026-12-21 turned into "I chose Enhanced and was
+        // billed Standard". Now it is refused by name.
         let mut r = EngineRegistry::new(STANDARD_ID);
         r.register(Arc::new(Mock(meta(STANDARD_ID))));
-        r.register(Arc::new(Mock(meta(GEMINI_ID)))); // Premium — not client-direct
+        r.register(Arc::new(Mock(meta(GEMINI_ID)))); // Premium
         let mut cartesia_meta = meta(CARTESIA_ID);
         cartesia_meta.capabilities.client_direct = true;
-        r.register(Arc::new(Mock(cartesia_meta))); // Enhanced — client-direct
-
-        // Sanity: plain `resolve` (used by every other call site) still returns it —
-        // this proves the refusal lives in `resolve_for_phone`, not in `resolve` itself.
-        assert_eq!(r.resolve(Some(CARTESIA_ID)).metadata().id, CARTESIA_ID);
+        r.register(Arc::new(Mock(cartesia_meta))); // Enhanced
 
         assert_eq!(
-            r.resolve_for_phone(Some(CARTESIA_ID)).metadata().id,
-            STANDARD_ID,
-            "a client-direct engine must fall back to the default for a phone leg"
+            r.for_phone(Some(CARTESIA_ID), None).err(),
+            Some(PhoneEngineError::NotPhoneCapable)
         );
-        // An ordinary (non-client-direct) engine and an absent id are both untouched.
         assert_eq!(
-            r.resolve_for_phone(Some(STANDARD_ID)).metadata().id,
+            r.for_phone(Some("no-such-tier"), None).err(),
+            Some(PhoneEngineError::Unknown)
+        );
+        // A named engine wins over the org default, and an ordinary one passes untouched.
+        let e = r.for_phone(Some(GEMINI_ID), Some(STANDARD_ID)).unwrap();
+        assert_eq!(e.engine.metadata().id, GEMINI_ID);
+        assert_eq!(e.ignored_default, None);
+        // Nothing named: the org default, then the deployment default.
+        assert_eq!(
+            r.for_phone(None, Some(GEMINI_ID))
+                .unwrap()
+                .engine
+                .metadata()
+                .id,
+            GEMINI_ID
+        );
+        assert_eq!(
+            r.for_phone(None, None).unwrap().engine.metadata().id,
             STANDARD_ID
         );
-        assert_eq!(r.resolve_for_phone(None).metadata().id, STANDARD_ID);
-        // Tier-Uniform Media Pump Behavior (`voip-call-hangup-and-audio-regression`
-        // spec, R35): Standard and Premium (Gemini, non-client-direct) both pass through
-        // untouched — every phone leg that reaches `run_leg` is therefore either the
-        // caller's own non-client-direct choice or the Standard substitute, never a
-        // client-direct engine. Same structural guarantee already proven above for
-        // Cartesia/Enhanced, extended here to the third selectable tier.
-        assert_eq!(
-            r.resolve_for_phone(Some(GEMINI_ID)).metadata().id,
-            GEMINI_ID,
-            "Premium (non-client-direct) must pass through untouched for a phone leg"
-        );
+        // An org default that cannot serve a call is set aside AND reported.
+        let d = r.for_phone(None, Some(CARTESIA_ID)).unwrap();
+        assert_eq!(d.engine.metadata().id, STANDARD_ID);
+        assert_eq!(d.ignored_default.as_deref(), Some(CARTESIA_ID));
+        // Plain `resolve` is untouched for every other call site.
+        assert_eq!(r.resolve(Some(CARTESIA_ID)).metadata().id, CARTESIA_ID);
     }
 }
