@@ -1206,6 +1206,9 @@ pub async fn serve() {
                 Duration::from_secs(6 * 60 * 60),
             ));
         }
+        if let Some(provider) = state.telephony.clone() {
+            tokio::spawn(crate::voip::service::log_usage_shape(provider));
+        }
         let interval = Duration::from_secs(60);
         tracing::info!("VoIP duration reaper + settlement sweep enabled (every 60s)");
         tokio::spawn(crate::voip::webhook::run_sweep(

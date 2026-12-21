@@ -242,6 +242,17 @@ pub struct RecordingConfig {
     pub beep: bool,
 }
 
+/// The structure of a provider's usage report, with every value stripped.
+///
+/// `fields` are `(path, json type)` pairs such as `("data[].cost", "string")`; `options`
+/// are the filter/field names the provider says it supports. Nothing here can carry a
+/// phone number, an amount or an identifier — that is the point of the type.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsageShape {
+    pub options: Vec<String>,
+    pub fields: Vec<(String, &'static str)>,
+}
+
 /// Authoritative post-call billing record from the provider.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cdr {
@@ -1006,6 +1017,18 @@ pub trait TelephonyProvider: Send + Sync {
 
     /// Pull the current rate deck (D11).
     async fn fetch_rate_deck(&self) -> Result<Vec<Rate>, ProviderError>;
+
+    /// Read-only probe of the provider's usage-report API: what fields does it actually
+    /// return? Field NAMES and TYPES only, never a value — a CDR row carries phone numbers.
+    ///
+    /// This exists so a cost parser is written against a shape somebody has seen, not one
+    /// somebody hoped for (see `TelnyxProvider::fetch_rate_deck`). Providers without such
+    /// an API keep the default.
+    async fn probe_usage_reports(&self) -> Result<UsageShape, ProviderError> {
+        Err(ProviderError::Unsupported {
+            operation: "probe the provider's usage reports",
+        })
+    }
 
     // ---- number management (spec 0115) ------------------------------------
     //
