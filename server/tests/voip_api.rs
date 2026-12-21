@@ -750,6 +750,130 @@ async fn the_recording_route_is_tenant_scoped_like_call_detail() {
 }
 
 #[tokio::test]
+async fn a_released_number_is_not_listed_unless_asked_for() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    let live = format!("+34{}", rand_suffix());
+    let gone = format!("+34{}", rand_suffix());
+    for (e164, status) in [(live.as_str(), "active"), (gone.as_str(), "released")] {
+        sqlx::query(
+            "INSERT INTO voip_numbers (org_id, provider, e164, country, label, status)
+             VALUES ($1, 'mock', $2, 'ES', 'n', $3)",
+        )
+        .bind(org)
+        .bind(e164)
+        .bind(status)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    }
+    let list = |extra: &'static str| {
+        let url = format!(
+            "{}/api/business/organizations/{org}/voip/numbers{extra}",
+            base(&srv)
+        );
+        let jwt = jwt.clone();
+        async move {
+            let body: Value = client()
+                .get(url)
+                .bearer_auth(&jwt)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            body["numbers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|n| n["e164"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        }
+    };
+    let default = list("").await;
+    assert!(
+        default.contains(&live) && !default.contains(&gone),
+        "{default:?}"
+    );
+    let all = list("?include_released=true").await;
+    assert!(all.contains(&live) && all.contains(&gone), "{all:?}");
+}
+
+#[tokio::test]
+async fn the_call_detail_names_the_project_the_call_belongs_to() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    let call = make_call(&srv, org, owner).await;
+    let project: Uuid = sqlx::query_scalar(
+        "INSERT INTO projects (org_id, name, created_by) VALUES ($1, 'SiS', $2) RETURNING id",
+    )
+    .bind(org)
+    .bind(owner)
+    .fetch_one(&srv.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE voip_calls SET project_id = $1 WHERE id = $2")
+        .bind(project)
+        .bind(call)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    let body: Value = client()
+        .get(format!(
+            "{}/api/business/organizations/{org}/voip/calls/{call}",
+            base(&srv)
+        ))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["project_name"], json!("SiS"), "{body}");
+}
+
+#[tokio::test]
+async fn analytics_count_the_calls_and_spend_is_net_of_the_hold_refund() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    let _a = make_call(&srv, org, owner).await;
+    let _b = make_call(&srv, org, owner).await;
+    // A 100-credit hold, 60 of which went back when the call ended short.
+    for (kind, amount) in [("voip_hold", -100i32), ("voip_hold_release", 60)] {
+        sqlx::query(
+            "INSERT INTO organization_credits_transactions (org_id, type, amount)
+             VALUES ($1, $2, $3)",
+        )
+        .bind(org)
+        .bind(kind)
+        .bind(amount)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    }
+    let body: Value = client()
+        .get(format!(
+            "{}/api/business/organizations/{org}/voip/analytics?days=30",
+            base(&srv)
+        ))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["totals"]["calls"], json!(2), "{body}");
+    assert_eq!(body["totals"]["outbound"], json!(2), "{body}");
+    assert_eq!(body["telephony_credits_spent"], json!(40), "{body}");
+}
+
+#[tokio::test]
 async fn the_numbers_list_is_scoped_to_the_org_and_carries_its_verification_state() {
     // Spec 0112 R3. The dialer's caller-id select shipped with a single hardcoded
     // "default" option because nothing served the org's own numbers. This lists the
@@ -1048,6 +1172,13 @@ async fn an_org_without_a_live_subscription_still_cannot_dial() {
     );
     let body: Value = res.json().await.unwrap();
     assert_eq!(body["error"], json!("destination_not_allowed"));
+    // The wire code is unchanged for the dialers, but an admin can now tell this was the
+    // subscription and not the destination.
+    assert_eq!(body["reason_detail"], json!("subscription_inactive"));
+    assert!(
+        body["balance_credits"].is_i64(),
+        "a refusal must still carry the balance: {body}"
+    );
 }
 
 #[tokio::test]
@@ -1111,6 +1242,51 @@ async fn a_destination_with_no_rate_is_refused_rather_than_priced() {
     assert_eq!(res.status(), StatusCode::PAYMENT_REQUIRED);
     let body: Value = res.json().await.unwrap();
     assert_eq!(body["error"], json!("rate_unavailable"));
+    assert_eq!(body["reason_detail"], json!("rate_missing"));
+    assert!(
+        body["balance_credits"].is_i64(),
+        "credits must show even when the price is unavailable: {body}"
+    );
+}
+
+#[tokio::test]
+async fn diagnostics_explain_a_missing_price_and_never_place_a_call() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+
+    client()
+        .put(format!(
+            "{}/api/business/organizations/{org}/voip/settings",
+            base(&srv)
+        ))
+        .bearer_auth(&jwt)
+        .json(&json!({ "enabled": true, "home_country": "IT" }))
+        .send()
+        .await
+        .unwrap();
+
+    let res = client()
+        .get(format!(
+            "{}/api/business/organizations/{org}/voip/diagnostics",
+            base(&srv)
+        ))
+        .query(&[("to", "+263771234567")])
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["country"], json!("ZW"));
+    assert_eq!(body["rate"]["outcome"], json!("NoRow"));
+    assert!(body["balance_credits"].is_i64(), "{body}");
+    assert!(
+        body["permission"]["subscription_active"].is_boolean(),
+        "{body}"
+    );
+    // The number itself is masked, as in `quote`.
+    assert!(!body["destination"].as_str().unwrap().contains("771234567"));
 }
 
 // ---- concurrency caps (R6) ------------------------------------------------
@@ -1138,7 +1314,7 @@ async fn enable_dialing(srv: &Server, org: Uuid, jwt: &str, max_per_user: i64) {
     sqlx::query(
         "INSERT INTO voip_rates (provider, prefix, description, cost_per_minute, fetched_at)
          VALUES ('mock', '39', 'Italy', 0.010, now())
-         ON CONFLICT (provider, prefix) DO UPDATE SET fetched_at = now()",
+         ON CONFLICT (provider, prefix, origination) DO UPDATE SET fetched_at = now()",
     )
     .execute(&srv.pool)
     .await

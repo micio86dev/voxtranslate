@@ -68,6 +68,10 @@ pub fn routes() -> Router<AppState> {
             get(voip_analytics::summary),
         )
         .route(
+            "/api/business/organizations/{org_id}/voip/diagnostics",
+            get(diagnostics),
+        )
+        .route(
             "/api/business/organizations/{org_id}/voip/settings",
             get(get_settings).put(put_settings),
         )
@@ -200,6 +204,25 @@ async fn check_project(
     Ok(())
 }
 
+/// A refusal that also tells the admin WHY and what the org can still spend.
+///
+/// `error` stays the stable code both dialers localise. `reason_detail` is the specific
+/// cause (`subscription_inactive`, `rate_expired`…) and `balance_credits` is sent even on a
+/// refusal, so the dialer never has to show a dash for credits the org plainly has.
+fn refusal_response(e: VoipError, detail: Option<&'static str>, balance: Option<i32>) -> Response {
+    let code = e.code();
+    let status = err_response(e).status();
+    (
+        status,
+        Json(json!({
+            "error": code,
+            "reason_detail": detail,
+            "balance_credits": balance,
+        })),
+    )
+        .into_response()
+}
+
 fn err_response(e: VoipError) -> Response {
     if matches!(e, VoipError::Refused(_)) {
         // Counted apart from `failed`: a rising refusal rate is usually a customer hitting
@@ -280,7 +303,15 @@ pub async fn quote(
 
     let dest = E164::parse(&body.destination).map_err(|e| err_response(VoipError::BadNumber(e)))?;
 
-    let world = service::load_world(pool, cfg, org_id, user.user_id, &dest)
+    let origin = origin_digits(
+        pool,
+        org_id,
+        body.caller_id.as_deref(),
+        provider.metadata().default_caller_id.as_deref(),
+    )
+    .await
+    .map_err(db_err)?;
+    let world = service::load_world(pool, cfg, org_id, user.user_id, &dest, origin.as_deref())
         .await
         .map_err(db_err)?;
 
@@ -313,6 +344,17 @@ pub async fn quote(
         .await
         .map_err(db_err)?;
 
+    // Read BEFORE the gate, so a refusal can still carry it: the dialer used to print "—"
+    // for the org's credits whenever a quote was refused. The caller is already a member of
+    // this org (`require_role`), so this tells them nothing they could not see anyway.
+    let balance: i32 =
+        sqlx::query_scalar("SELECT credits_balance FROM organizations WHERE id = $1")
+            .bind(org_id)
+            .fetch_one(pool)
+            .await
+            .map_err(db_err)?;
+    let in_rollout = cfg.beta_org_ids.iter().any(|id| id == &org_id.to_string());
+
     let q = service::check_and_quote(
         cfg,
         &world,
@@ -320,14 +362,25 @@ pub async fn quote(
         engine.metadata(),
         intent,
         subscription_active,
-        cfg.beta_org_ids.iter().any(|id| id == &org_id.to_string()),
+        in_rollout,
         // No tier can guarantee EU-only processing today; see docs/voip-data-flow.md.
         // Sourced here rather than hardcoded deeper so it flips in one place.
         false,
         provider.metadata().eu_telephony,
         minutes,
     )
-    .map_err(err_response)?;
+    .map_err(|e| {
+        let detail = service::refusal_detail(
+            &e,
+            &world,
+            &dest,
+            subscription_active,
+            in_rollout,
+            false,
+            provider.metadata().eu_telephony,
+        );
+        refusal_response(e, detail, Some(balance))
+    })?;
 
     // AFTER the policy gate, never before it. `policy::check` puts entitlement first so a
     // prober learns their organisation is not entitled before they learn anything else;
@@ -353,13 +406,6 @@ pub async fn quote(
         .await?;
     }
 
-    let balance: i32 =
-        sqlx::query_scalar("SELECT credits_balance FROM organizations WHERE id = $1")
-            .bind(org_id)
-            .fetch_one(pool)
-            .await
-            .map_err(db_err)?;
-
     let disclosure = consent::plan(
         world.org.consent_policy,
         intent,
@@ -382,6 +428,119 @@ pub async fn quote(
         "transcription": intent.transcription,
         "consent_policy": world.org.consent_policy.as_str(),
         "disclosure_language": disclosure.body.map(|_| disclosure.language.clone()),
+    }))
+    .into_response())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DiagnosticsQuery {
+    /// The destination to explain, E.164.
+    to: String,
+}
+
+/// `GET …/voip/diagnostics?to=+34…` (admin+) — why would a call to this number be refused?
+///
+/// Runs exactly what `quote` runs, but reports every layer instead of stopping at the
+/// first: entitlement, destination permission, the rate row that matched (and how old it
+/// is), the state of the deck, the caller numbers, and the credits. Places no call and
+/// reserves nothing, so it is the safe way to check a destination after fixing the deck.
+pub async fn diagnostics(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(org_id): Path<Uuid>,
+    Query(q): Query<DiagnosticsQuery>,
+) -> Result<Response, Response> {
+    let pool = require_pool(&state)?;
+    require_role(pool, org_id, user.user_id, ADMIN).await?;
+    let cfg = cfg(&state)?;
+    let provider = provider(&state)?;
+
+    let dest = E164::parse(&q.to).map_err(|e| err_response(VoipError::BadNumber(e)))?;
+    let origin = origin_digits(
+        pool,
+        org_id,
+        None,
+        provider.metadata().default_caller_id.as_deref(),
+    )
+    .await
+    .map_err(db_err)?;
+    let world = service::load_world(pool, cfg, org_id, user.user_id, &dest, origin.as_deref())
+        .await
+        .map_err(db_err)?;
+    let subscription_active = crate::business::credits::org_subscription_active(pool, org_id)
+        .await
+        .map_err(db_err)?;
+    let in_rollout = cfg.beta_org_ids.iter().any(|id| id == &org_id.to_string());
+
+    let ctx = service::dial_context(
+        &dest,
+        &world,
+        subscription_active,
+        in_rollout,
+        false,
+        provider.metadata().eu_telephony,
+    );
+    let permission = crate::voip::policy::check(&ctx);
+    let permission_detail = crate::voip::policy::refusal_detail(&ctx);
+
+    let number_type: Option<String> = match &world.rate_detail.matched_prefix {
+        Some(prefix) => sqlx::query_scalar(
+            "SELECT number_type FROM voip_rates WHERE provider = $1 AND prefix = $2 LIMIT 1",
+        )
+        .bind(&cfg.provider)
+        .bind(prefix)
+        .fetch_optional(pool)
+        .await
+        .map_err(db_err)?,
+        None => None,
+    };
+
+    let deck = service::rate_deck_health(pool, &cfg.provider)
+        .await
+        .map_err(db_err)?;
+    let numbers: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT status, count(*) FROM voip_numbers WHERE org_id = $1 GROUP BY status",
+    )
+    .bind(org_id)
+    .fetch_all(pool)
+    .await
+    .map_err(db_err)?;
+    let balance: i32 =
+        sqlx::query_scalar("SELECT credits_balance FROM organizations WHERE id = $1")
+            .bind(org_id)
+            .fetch_one(pool)
+            .await
+            .map_err(db_err)?;
+
+    let rate = world.rate.as_ref();
+    Ok(Json(json!({
+        "destination": dest.masked(),
+        "country": dest.region(),
+        "number_type": number_type,
+        "permission": {
+            "allowed": permission.is_ok(),
+            "reason": permission.err().map(|r| r.as_str()),
+            "detail": permission_detail,
+            "subscription_active": subscription_active,
+            "org_enabled": world.org.policy.enabled,
+        },
+        "rate": {
+            "outcome": format!("{:?}", world.rate_detail.outcome),
+            "matched_prefix": world.rate_detail.matched_prefix,
+            "age_secs": world.rate_detail.age_secs,
+            "origination": rate.map(|r| r.origination.clone()),
+            "cost_per_minute": rate.map(|r| r.cost_per_minute),
+            "stale": rate.map(|r| r.stale),
+            "origin_known": origin.is_some(),
+        },
+        "deck": deck.map(|(rows, age)| json!({
+            "rows": rows,
+            "age_secs": age.num_seconds(),
+            "fresh_max_secs": cfg.rate_max_age_secs,
+            "stale_max_secs": cfg.rate_stale_max_age_secs,
+        })),
+        "numbers_by_status": numbers.into_iter().collect::<std::collections::BTreeMap<_, _>>(),
+        "balance_credits": balance,
     }))
     .into_response())
 }
@@ -421,7 +580,15 @@ pub async fn dial(
 
     let dest = E164::parse(&body.destination).map_err(|e| err_response(VoipError::BadNumber(e)))?;
 
-    let world = service::load_world(pool, cfg, org_id, user.user_id, &dest)
+    let origin = origin_digits(
+        pool,
+        org_id,
+        body.caller_id.as_deref(),
+        provider.metadata().default_caller_id.as_deref(),
+    )
+    .await
+    .map_err(db_err)?;
+    let world = service::load_world(pool, cfg, org_id, user.user_id, &dest, origin.as_deref())
         .await
         .map_err(db_err)?;
 
@@ -468,6 +635,14 @@ pub async fn dial(
         .await
         .map_err(db_err)?;
 
+    let balance: i32 =
+        sqlx::query_scalar("SELECT credits_balance FROM organizations WHERE id = $1")
+            .bind(org_id)
+            .fetch_one(pool)
+            .await
+            .map_err(db_err)?;
+    let in_rollout = cfg.beta_org_ids.iter().any(|id| id == &org_id.to_string());
+
     let q = service::check_and_quote(
         cfg,
         &world,
@@ -475,12 +650,23 @@ pub async fn dial(
         engine.metadata(),
         intent,
         subscription_active,
-        cfg.beta_org_ids.iter().any(|id| id == &org_id.to_string()),
+        in_rollout,
         false,
         provider.metadata().eu_telephony,
         minutes,
     )
-    .map_err(err_response)?;
+    .map_err(|e| {
+        let detail = service::refusal_detail(
+            &e,
+            &world,
+            &dest,
+            subscription_active,
+            in_rollout,
+            false,
+            provider.metadata().eu_telephony,
+        );
+        refusal_response(e, detail, Some(balance))
+    })?;
 
     let created = service::dial(
         pool,
@@ -535,6 +721,37 @@ pub async fn dial(
         .into_response())
 }
 
+/// Digits of the number a call would be placed FROM, for origination-aware pricing.
+/// Soft by design: it never refuses (that is `resolve_caller_id`'s job) and an org with no
+/// number yet simply prices from the global row.
+async fn origin_digits(
+    pool: &crate::db::Pool,
+    org_id: Uuid,
+    requested: Option<&str>,
+    provider_default: Option<&str>,
+) -> Result<Option<String>, sqlx::Error> {
+    let owned: Option<String> = sqlx::query_scalar(
+        "SELECT e164 FROM voip_numbers
+         WHERE org_id = $1 AND status <> 'released' AND outbound_enabled
+           AND verification_status = 'verified' AND ($2::text IS NULL OR e164 = $2)
+         ORDER BY is_default DESC, created_at
+         LIMIT 1",
+    )
+    .bind(org_id)
+    .bind(requested)
+    .fetch_optional(pool)
+    .await?;
+    Ok(owned
+        .or_else(|| {
+            requested
+                .is_none()
+                .then(|| provider_default.map(str::to_string))
+                .flatten()
+        })
+        .map(|n| n.chars().filter(char::is_ascii_digit).collect::<String>())
+        .filter(|d| !d.is_empty()))
+}
+
 /// Resolve the presented caller id from numbers the org actually owns.
 async fn resolve_caller_id(
     pool: &crate::db::Pool,
@@ -545,7 +762,7 @@ async fn resolve_caller_id(
     let row: Option<String> = match requested {
         Some(want) => sqlx::query_scalar(
             "SELECT e164 FROM voip_numbers
-             WHERE org_id = $1 AND e164 = $2 AND outbound_enabled
+             WHERE org_id = $1 AND e164 = $2 AND outbound_enabled AND status <> 'released'
                AND verification_status = 'verified'",
         )
         .bind(org_id)
@@ -555,7 +772,8 @@ async fn resolve_caller_id(
         .map_err(db_err)?,
         None => sqlx::query_scalar(
             "SELECT e164 FROM voip_numbers
-             WHERE org_id = $1 AND outbound_enabled AND verification_status = 'verified'
+             WHERE org_id = $1 AND outbound_enabled AND status <> 'released'
+               AND verification_status = 'verified'
              ORDER BY is_default DESC, created_at
              LIMIT 1",
         )
@@ -716,6 +934,8 @@ struct CallDetailRow {
     ai_analysis_requested: bool,
     consent_status: String,
     project_id: Option<Uuid>,
+    /// The project's name, so the detail page can say which project the call belongs to.
+    project_name: Option<String>,
     /// Who was called, when the address book knew (spec 0114). Null after the contact is
     /// deleted — the call outlives the convenience data that described it.
     contact_id: Option<Uuid>,
@@ -749,9 +969,10 @@ pub async fn detail(
                 (c.recording_status = 'saved' AND c.provider_recording_id IS NOT NULL)
                     AS recording_available,
                 c.transcription_status, c.ai_analysis_requested, c.consent_status,
-                c.project_id, c.contact_id, ct.name AS contact_name
+                c.project_id, p.name AS project_name, c.contact_id, ct.name AS contact_name
          FROM voip_calls c
          JOIN call_sessions s ON s.id = c.session_id
+         LEFT JOIN projects p ON p.id = c.project_id
          LEFT JOIN voip_contacts ct ON ct.id = c.contact_id
          WHERE c.id = $1 AND c.org_id = $2 AND ($3 OR c.user_id = $4)",
     )
@@ -877,10 +1098,19 @@ struct NumberRow {
 /// The numbers are returned in full. R23's masking rule is about the **recipient's**
 /// number in logs and lists; these belong to the organisation asking for them, and a
 /// caller id you cannot read is not a caller id you can choose.
+#[derive(Debug, Default, Deserialize)]
+pub struct NumbersQuery {
+    /// Give-backs are kept as rows (the history of what the org owned) but are not part of
+    /// its working inventory, so they are hidden unless asked for.
+    #[serde(default)]
+    include_released: bool,
+}
+
 pub async fn numbers(
     State(state): State<AppState>,
     user: AuthUser,
     Path(org_id): Path<Uuid>,
+    Query(q): Query<NumbersQuery>,
 ) -> Result<Response, Response> {
     let pool = require_pool(&state)?;
     require_role(pool, org_id, user.user_id, MEMBER).await?;
@@ -890,10 +1120,11 @@ pub async fn numbers(
                 verification_status, status, status_reason, regulatory_requirement,
                 customer_monthly_usd, next_renewal_at
          FROM voip_numbers
-         WHERE org_id = $1
+         WHERE org_id = $1 AND ($2 OR status <> 'released')
          ORDER BY is_default DESC, created_at",
     )
     .bind(org_id)
+    .bind(q.include_released)
     .fetch_all(pool)
     .await
     .map_err(db_err)?;

@@ -349,6 +349,78 @@ pub struct Rate {
     pub description: String,
     /// When this row was synced. Freshness is a correctness property, not metadata.
     pub fetched_at: DateTime<Utc>,
+    /// Comma-separated digit prefixes of the CALLER number this price applies to; empty = any.
+    pub origination: String,
+    /// Older than the fresh window but inside the stale one: `cost_per_minute` already
+    /// carries the safety margin, and admins are warned the deck needs re-importing.
+    pub stale: bool,
+}
+
+/// How old a deck row may be before it stops pricing a call.
+#[derive(Debug, Clone, Copy)]
+pub struct RateFreshness {
+    /// Up to this age a row is used as-is.
+    pub fresh_max: Duration,
+    /// Up to this age a row is used with `margin` added. Past it, the call is refused.
+    pub stale_max: Duration,
+    /// Fraction added to the cost of a stale row (0.25 = +25%).
+    pub margin: Decimal,
+}
+
+/// Pick the price for one destination out of every row sharing its longest matching prefix.
+///
+/// Origination preference: the longest row prefix that matches the caller number wins; a
+/// row with no origination is the global price. When the caller is unknown or no row
+/// matches it, the DEAREST row is used — pricing a call below what Telnyx may charge is
+/// the failure this module refuses everywhere else.
+pub fn pick_rate(
+    candidates: Vec<Rate>,
+    origin_digits: Option<&str>,
+    now: DateTime<Utc>,
+    freshness: RateFreshness,
+) -> Result<Rate, FailureReason> {
+    let origin = origin_digits.unwrap_or("");
+    let best_len = candidates.iter().map(|r| r.prefix.len()).max();
+    let at_best = candidates
+        .into_iter()
+        .filter(|r| Some(r.prefix.len()) == best_len);
+    let rows: Vec<Rate> = at_best.collect();
+
+    // Specificity of a row = the longest caller prefix in its list that the caller matches;
+    // `None` means the row does not apply to this caller, `Some(0)` is the global row.
+    let specificity = |r: &Rate| -> Option<usize> {
+        if r.origination.is_empty() {
+            return Some(0);
+        }
+        r.origination
+            .split(',')
+            .filter(|o| !o.is_empty() && origin.starts_with(o))
+            .map(str::len)
+            .max()
+    };
+    let matched = rows
+        .iter()
+        .filter_map(|r| specificity(r).map(|s| (s, r)))
+        .max_by_key(|(s, _)| *s)
+        .map(|(_, r)| r.clone());
+    let mut rate = match matched {
+        Some(r) => r,
+        None => rows
+            .into_iter()
+            .max_by_key(|r| r.cost_per_minute)
+            .ok_or(FailureReason::RateUnavailable)?,
+    };
+
+    let age = now.signed_duration_since(rate.fetched_at);
+    if age > freshness.stale_max.max(freshness.fresh_max) {
+        return Err(FailureReason::RateUnavailable);
+    }
+    if age > freshness.fresh_max {
+        rate.stale = true;
+        rate.cost_per_minute =
+            (rate.cost_per_minute * (Decimal::ONE + freshness.margin)).round_dp(MONEY_DP);
+    }
+    Ok(rate)
 }
 
 /// The synced rate deck.
@@ -726,11 +798,103 @@ mod tests {
             cost_per_minute: d(cost),
             description: prefix.into(),
             fetched_at: Utc::now() - Duration::hours(age_hours),
+            origination: String::new(),
+            stale: false,
         }
     }
 
     fn n(raw: &str) -> E164 {
         E164::parse(raw).expect("test number")
+    }
+
+    fn orig_rate(prefix: &str, origination: &str, cost: &str, age_days: i64) -> Rate {
+        Rate {
+            origination: origination.into(),
+            fetched_at: Utc::now() - Duration::days(age_days),
+            ..rate(prefix, cost, 0)
+        }
+    }
+
+    fn fresh_30_stale_180() -> RateFreshness {
+        RateFreshness {
+            fresh_max: Duration::days(30),
+            stale_max: Duration::days(180),
+            margin: d("0.25"),
+        }
+    }
+
+    #[test]
+    fn spain_mobile_346_prices_by_origination_and_beats_the_shorter_34_row() {
+        let rows = vec![
+            orig_rate("34", "", "0.0100", 1),
+            orig_rate("346", "", "0.0233", 1),
+            orig_rate("346", "34", "0.0240", 1),
+            orig_rate("346", "39", "0.0211", 1),
+        ];
+        let pick = |origin: Option<&str>| {
+            pick_rate(rows.clone(), origin, Utc::now(), fresh_30_stale_180())
+                .unwrap()
+                .cost_per_minute
+        };
+        // Spanish caller (+34 828…) → the local-origination row, not an arbitrary last row.
+        assert_eq!(pick(Some("34828123456")), d("0.0240"));
+        // Italian caller → the EEA-style row.
+        assert_eq!(pick(Some("390212345678")), d("0.0211"));
+        // Unknown caller → the global row, never the cheaper shorter 34 prefix.
+        assert_eq!(pick(None), d("0.0233"));
+    }
+
+    #[test]
+    fn with_only_origination_rows_an_unmatched_caller_pays_the_dearest() {
+        let rows = vec![
+            orig_rate("346", "34", "0.0240", 1),
+            orig_rate("346", "39", "0.0211", 1),
+        ];
+        let r = pick_rate(rows, Some("1415555"), Utc::now(), fresh_30_stale_180()).unwrap();
+        assert_eq!(r.cost_per_minute, d("0.0240"));
+    }
+
+    #[test]
+    fn a_rate_between_30_and_180_days_is_priced_with_the_safety_margin() {
+        let r = pick_rate(
+            vec![orig_rate("346", "", "0.0200", 90)],
+            None,
+            Utc::now(),
+            fresh_30_stale_180(),
+        )
+        .unwrap();
+        assert!(r.stale);
+        assert_eq!(r.cost_per_minute, d("0.0250"));
+    }
+
+    #[test]
+    fn a_fresh_rate_is_not_marked_stale_or_padded() {
+        let r = pick_rate(
+            vec![orig_rate("346", "", "0.0200", 5)],
+            None,
+            Utc::now(),
+            fresh_30_stale_180(),
+        )
+        .unwrap();
+        assert!(!r.stale);
+        assert_eq!(r.cost_per_minute, d("0.0200"));
+    }
+
+    #[test]
+    fn a_rate_older_than_180_days_refuses_the_call() {
+        let r = pick_rate(
+            vec![orig_rate("346", "", "0.0200", 181)],
+            None,
+            Utc::now(),
+            fresh_30_stale_180(),
+        );
+        assert_eq!(r.unwrap_err(), FailureReason::RateUnavailable);
+    }
+
+    #[test]
+    fn no_candidates_means_no_rate() {
+        let r = pick_rate(vec![], None, Utc::now(), fresh_30_stale_180());
+        assert_eq!(r.unwrap_err(), FailureReason::RateUnavailable);
     }
 
     #[test]

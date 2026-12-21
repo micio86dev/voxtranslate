@@ -70,6 +70,9 @@ const DESC_KEYS: &[&str] = &[
     "destination name",
     "region",
 ];
+/// Optional: who the caller is. Telnyx prices one destination differently per origin group
+/// (EEA, local, global) and publishes the groups as comma-separated prefix LISTS.
+const ORIGIN_KEYS: &[&str] = &["origination prefixes", "origination prefix", "origination"];
 const TYPE_KEYS: &[&str] = &["type", "number type", "line type", "destination type"];
 
 fn main() -> ExitCode {
@@ -198,6 +201,24 @@ pub struct ImportedRate {
     pub cost_per_minute: Decimal,
     pub description: String,
     pub number_type: String,
+    /// Normalised caller-prefix list, e.g. `"34,39"`; empty = the price for any origin.
+    pub origination: String,
+}
+
+/// Digit groups of a cell that may hold a list (`"31, 32, +33"`), in order, deduplicated.
+///
+/// Only `,` and `;` separate prefixes. Whitespace does NOT: a prefix formatted for humans
+/// (`"+1 264"`, `"+44 20"`) is one prefix, and splitting it would invent a stray `1` or
+/// `44` row that prices every NANP or UK destination at the wrong rate, with no error.
+fn digit_groups(cell: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in cell.split([',', ';']) {
+        let d: String = part.chars().filter(|c| c.is_ascii_digit()).collect();
+        if !d.is_empty() && !out.contains(&d) {
+            out.push(d);
+        }
+    }
+    out
 }
 
 /// Parse a rate deck, or say exactly why it could not be.
@@ -277,8 +298,9 @@ pub fn parse(raw: &str) -> Result<Vec<ImportedRate>, String> {
         .ok_or_else(|| missing("cost", COST_KEYS))?;
     let i_desc = find(DESC_KEYS).map_err(|hits| ambiguous("description", hits))?;
     let i_type = find(TYPE_KEYS).map_err(|hits| ambiguous("type", hits))?;
+    let i_origin = find(ORIGIN_KEYS).map_err(|hits| ambiguous("origination", hits))?;
 
-    let mut out: HashMap<String, ImportedRate> = HashMap::new();
+    let mut out: HashMap<(String, String), ImportedRate> = HashMap::new();
     for (n, line) in lines.enumerate() {
         let f = split(line, delim);
         let get = |i: usize| -> String {
@@ -287,13 +309,15 @@ pub fn parse(raw: &str) -> Result<Vec<ImportedRate>, String> {
                 .unwrap_or_default()
         };
 
-        let prefix: String = get(i_prefix)
-            .chars()
-            .filter(|c| c.is_ascii_digit())
-            .collect();
-        if prefix.is_empty() {
+        // A destination cell can itself be a list ("346, 347"); gluing it into one prefix
+        // ("346347") yields a row nothing ever matches, so each group is its own row.
+        let prefixes = digit_groups(&get(i_prefix));
+        if prefixes.is_empty() {
             continue; // a blank or a totals row, not an error
         }
+        let origination = i_origin
+            .map(|i| digit_groups(&get(i)).join(","))
+            .unwrap_or_default();
 
         let raw_cost = get(i_cost);
         let cost: Decimal = parse_price(&raw_cost).ok_or_else(|| {
@@ -316,22 +340,29 @@ pub fn parse(raw: &str) -> Result<Vec<ImportedRate>, String> {
 
         // Last row wins for a repeated prefix, and the primary key would reject the
         // second anyway. Deduping here keeps the reported count honest.
-        out.insert(
-            prefix.clone(),
-            ImportedRate {
-                prefix,
-                cost_per_minute: cost,
-                description,
-                number_type,
-            },
-        );
+        for prefix in prefixes {
+            out.insert(
+                (prefix.clone(), origination.clone()),
+                ImportedRate {
+                    prefix,
+                    cost_per_minute: cost,
+                    description: description.clone(),
+                    number_type: number_type.clone(),
+                    origination: origination.clone(),
+                },
+            );
+        }
     }
 
     if out.is_empty() {
         return Err("no usable rows — every line had an empty prefix".into());
     }
     let mut v: Vec<ImportedRate> = out.into_values().collect();
-    v.sort_by(|a, b| a.prefix.cmp(&b.prefix));
+    v.sort_by(|a, b| {
+        a.prefix
+            .cmp(&b.prefix)
+            .then_with(|| a.origination.cmp(&b.origination))
+    });
     Ok(v)
 }
 
@@ -429,17 +460,18 @@ pub async fn write(
     // to put on a schedule, "eventually finishes" is not good enough.
     //
     // 2000 rows per statement: Postgres caps a statement at 65535 bind parameters and each
-    // row binds 5, so the ceiling is ~13k. Staying well under it leaves room for a column
+    // row binds 6, so the ceiling is ~13k. Staying well under it leaves room for a column
     // to be added here without the batch size silently becoming the thing that breaks.
     const BATCH: usize = 2000;
     for chunk in rates.chunks(BATCH) {
         let mut qb = sqlx::QueryBuilder::new(
             "INSERT INTO voip_rates \
-             (provider, prefix, description, cost_per_minute, currency, number_type, fetched_at) ",
+             (provider, prefix, origination, description, cost_per_minute, currency, number_type, fetched_at) ",
         );
         qb.push_values(chunk, |mut b, r| {
             b.push_bind(provider)
                 .push_bind(&r.prefix)
+                .push_bind(&r.origination)
                 .push_bind(&r.description)
                 .push_bind(r.cost_per_minute)
                 .push_bind("USD")
@@ -597,6 +629,54 @@ mod tests {
         let r = parse(csv).unwrap();
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].cost_per_minute, "0.0090".parse::<Decimal>().unwrap());
+    }
+
+    #[test]
+    fn spain_mobile_346_keeps_one_row_per_origination_group() {
+        // Telnyx lists +346 three times: global, from the EEA, from local numbers. The old
+        // importer kept whichever came last in the file.
+        let csv = format!(
+            "{TELNYX_GLOBAL_HEADER}\n\
+             ES,\"Spain - Mobile\",,346,\"Spain - Mobile\",60,60,0.0233,,\n\
+             ES,\"Spain - Mobile\",\"31, 32, 39\",346,\"Spain - Mobile\",60,60,0.0211,,\n\
+             ES,\"Spain - Mobile\",34,346,\"Spain - Mobile\",60,60,0.0240,,\n"
+        );
+        let r = parse(&csv).unwrap();
+        assert_eq!(r.len(), 3, "origination rows collapsed: {r:?}");
+        let by: HashMap<_, _> = r
+            .iter()
+            .map(|x| (x.origination.as_str(), x.cost_per_minute))
+            .collect();
+        assert_eq!(by[""], "0.0233".parse::<Decimal>().unwrap());
+        assert_eq!(by["31,32,39"], "0.0211".parse::<Decimal>().unwrap());
+        assert_eq!(by["34"], "0.0240".parse::<Decimal>().unwrap());
+        assert!(r.iter().all(|x| x.prefix == "346"));
+    }
+
+    #[test]
+    fn a_prefix_formatted_with_a_space_stays_one_prefix() {
+        // "+1 264" is Anguilla, not "1" plus "264": a stray "1" row would price every NANP
+        // destination at Anguilla's rate.
+        let csv = "Destination Prefixes,Rate\n\"+1 264\",0.20\n\"+44 20\",0.02\n";
+        let r = parse(csv).unwrap();
+        let prefixes: Vec<&str> = r.iter().map(|x| x.prefix.as_str()).collect();
+        assert_eq!(prefixes, vec!["1264", "4420"]);
+    }
+
+    #[test]
+    fn spaces_inside_one_list_item_do_not_split_it_but_commas_still_do() {
+        let csv = "Destination Prefixes,Rate\n\"+1 264, +44 20\",0.20\n";
+        let r = parse(csv).unwrap();
+        let prefixes: Vec<&str> = r.iter().map(|x| x.prefix.as_str()).collect();
+        assert_eq!(prefixes, vec!["1264", "4420"]);
+    }
+
+    #[test]
+    fn a_list_valued_destination_cell_becomes_one_row_per_prefix() {
+        let csv = "Destination Prefixes,Rate\n\"346, 347\",0.0233\n";
+        let r = parse(csv).unwrap();
+        let prefixes: Vec<&str> = r.iter().map(|x| x.prefix.as_str()).collect();
+        assert_eq!(prefixes, vec!["346", "347"], "glued into 346347?");
     }
 
     #[test]

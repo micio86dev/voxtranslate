@@ -144,6 +144,10 @@ pub async fn apply(pool: &Pool, event: &ProviderEvent) -> Result<Ingest, sqlx::E
                      ended_at = COALESCE(ended_at, $4),
                      duration_seconds = COALESCE(duration_seconds, $5),
                      failure_reason = COALESCE(failure_reason, $6),
+                     -- A call that ended is no longer live-transcribing; left at live it
+                     -- read as still processing for ever on the detail page.
+                     transcription_status = CASE WHEN $8 AND transcription_status = 'live'
+                                                 THEN 'ready' ELSE transcription_status END,
                      updated_at = $7
                  WHERE id = $1",
             )
@@ -158,6 +162,7 @@ pub async fn apply(pool: &Pool, event: &ProviderEvent) -> Result<Ingest, sqlx::E
             .bind(duration)
             .bind(hangup_reason(&event.kind))
             .bind(now)
+            .bind(new_state.is_terminal())
             .execute(&mut *tx)
             .await?;
 
@@ -1373,6 +1378,46 @@ mod tests {
             880,
             "1000 - 120 actually used; the other 180 held came back"
         );
+    }
+
+    #[tokio::test]
+    async fn a_call_that_was_transcribing_live_is_ready_once_it_ends() {
+        let Some(f) = setup(1000, "0.60").await else {
+            eprintln!("skipping — no DATABASE_URL");
+            return;
+        };
+        sqlx::query("UPDATE voip_calls SET transcription_status = 'live' WHERE id = $1")
+            .bind(f.call)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let answered_at = Utc::now() - chrono::Duration::seconds(30);
+        let mut a = f.event("a", ProviderEventKind::Answered);
+        a.occurred_at = answered_at;
+        apply(&f.pool, &a).await.unwrap();
+        let live: String =
+            sqlx::query_scalar("SELECT transcription_status FROM voip_calls WHERE id = $1")
+                .bind(f.call)
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+        assert_eq!(live, "live", "still transcribing while the call is up");
+
+        let mut h = f.event(
+            "h",
+            ProviderEventKind::Hangup {
+                cause: FailureReason::Unmapped,
+            },
+        );
+        h.occurred_at = answered_at + chrono::Duration::seconds(30);
+        apply(&f.pool, &h).await.unwrap();
+        let ended: String =
+            sqlx::query_scalar("SELECT transcription_status FROM voip_calls WHERE id = $1")
+                .bind(f.call)
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+        assert_eq!(ended, "ready");
     }
 
     #[tokio::test]
