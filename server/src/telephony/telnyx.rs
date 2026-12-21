@@ -1133,6 +1133,25 @@ fn normalise(body: &[u8]) -> Result<ProviderEvent, WebhookError> {
     })
 }
 
+/// Body of a `gather_using_speak` command: the consent prompt and the key it waits for.
+fn gather_using_speak_body(
+    text: &str,
+    language: &str,
+    voice: Option<&str>,
+    cfg: &GatherConfig,
+) -> Value {
+    json!({
+        "payload": text,
+        "payload_type": "text",
+        "language": speak_language(language),
+        "voice": voice.unwrap_or("female"),
+        "valid_digits": cfg.valid_digits,
+        "minimum_digits": 1,
+        "maximum_digits": cfg.max_digits,
+        "timeout_millis": cfg.timeout_secs.saturating_mul(1000),
+    })
+}
+
 /// Hangup facts from a `call.hangup` payload; empty for every other event.
 fn hangup_detail(p: &TelnyxPayload) -> EventDetail {
     EventDetail {
@@ -1312,6 +1331,42 @@ impl TelephonyProvider for TelnyxProvider {
             }),
         )
         .await
+    }
+
+    async fn speak_and_gather(
+        &self,
+        leg: &LegId,
+        speak: PlayRequest,
+        cfg: GatherConfig,
+    ) -> Result<(), ProviderError> {
+        match speak {
+            // One Call Control command: Telnyx stops the speech as soon as the digit lands.
+            PlayRequest::Speak {
+                text,
+                language,
+                voice,
+            } => {
+                self.action(
+                    leg,
+                    "gather_using_speak",
+                    gather_using_speak_body(&text, &language, voice.as_deref(), &cfg),
+                )
+                .await
+            }
+            other => {
+                self.play(leg, other).await?;
+                self.gather(leg, cfg).await
+            }
+        }
+    }
+
+    async fn stop_playback(&self, leg: &LegId) -> Result<(), ProviderError> {
+        // Nothing playing is not an error worth surfacing: the speech may already have
+        // ended, or `gather_using_speak` already stopped it.
+        if let Err(e) = self.action(leg, "playback_stop", json!({})).await {
+            tracing::debug!(error = %e, "playback_stop had nothing to stop");
+        }
+        Ok(())
     }
 
     async fn start_recording(
@@ -2292,6 +2347,30 @@ mod tests {
             assert_eq!(ev.leg_id, LegId::new("v3:leg-abc"));
             assert_eq!(ev.client_state.as_deref(), Some("call-42"), "{raw}");
         }
+    }
+
+    #[test]
+    fn the_consent_prompt_and_its_key_go_out_as_one_command() {
+        let body = gather_using_speak_body(
+            "This call may be recorded. Press 1 to agree.",
+            "en",
+            None,
+            &GatherConfig {
+                valid_digits: "1".into(),
+                max_digits: 1,
+                timeout_secs: 10,
+            },
+        );
+        assert_eq!(
+            body["payload"],
+            "This call may be recorded. Press 1 to agree."
+        );
+        assert_eq!(body["payload_type"], "text");
+        assert_eq!(body["valid_digits"], "1");
+        assert_eq!(body["minimum_digits"], 1);
+        assert_eq!(body["maximum_digits"], 1);
+        assert_eq!(body["timeout_millis"], 10_000);
+        assert_eq!(body["voice"], "female");
     }
 
     #[test]

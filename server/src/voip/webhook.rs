@@ -339,6 +339,27 @@ async fn apply_side_effects(
             .bind(event.detail.sip_code)
             .execute(&mut **tx)
             .await?;
+
+            // Hung up while the consent question was still open. Nobody agreed, so this is
+            // a timeout by another name — terminal, capture off — rather than a `pending`
+            // that nothing will ever resolve (the sweep only looks at live calls).
+            let abandoned = sqlx::query(
+                "UPDATE voip_calls
+                    SET consent_status = 'timeout', consent_received_at = now(),
+                        consent_method = 'hangup',
+                        recording_status = CASE WHEN recording_status = 'pending'
+                                                THEN 'none' ELSE recording_status END,
+                        transcription_status = CASE WHEN transcription_status = 'live'
+                                                    THEN 'none' ELSE transcription_status END
+                  WHERE id = $1 AND consent_status = 'pending'",
+            )
+            .bind(call_id)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected();
+            if abandoned > 0 {
+                tracing::info!(%call_id, "recipient hung up before answering the consent question");
+            }
         }
         ProviderEventKind::RecordingStarted => {
             sqlx::query(
