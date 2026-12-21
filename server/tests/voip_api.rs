@@ -2407,6 +2407,95 @@ async fn the_audio_path_opens_once_the_gate_is_answered() {
 }
 
 #[tokio::test]
+async fn pressing_a_key_stops_the_announcement_before_anything_else_happens() {
+    // 2026-12-21 retest: "I pressed 1 and the message kept going". The recipient's answer
+    // must cut the prompt short, and it must be on the record how consent was given.
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing_with_capture(&srv, org, &jwt).await;
+    let (call_id, leg) = dial_and_answer(&srv, org, &jwt, "it").await;
+    let provider = srv.provider.clone().unwrap();
+
+    let before = provider.commands().len();
+    post_event(&srv, call_id, &leg, "dtmf", Some('1')).await;
+    let after = provider.commands();
+
+    let stop_at = after[before..]
+        .iter()
+        .position(|c| matches!(c, MockCommand::StopPlayback(l) if *l == leg))
+        .expect("the announcement must be stopped when a key arrives");
+    let stream_at = after[before..]
+        .iter()
+        .position(|c| matches!(c, MockCommand::StartMedia(l, _) if *l == leg));
+    if let Some(stream_at) = stream_at {
+        assert!(
+            stop_at < stream_at,
+            "the prompt is stopped BEFORE the audio path opens, not after"
+        );
+    }
+
+    let (status, method): (String, Option<String>) =
+        sqlx::query_as("SELECT consent_status, consent_method FROM voip_calls WHERE id = $1")
+            .bind(call_id)
+            .fetch_one(&srv.pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "granted");
+    assert_eq!(method.as_deref(), Some("dtmf"));
+}
+
+#[tokio::test]
+async fn a_key_that_is_not_consent_also_stops_the_prompt_and_is_recorded_as_a_refusal() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing_with_capture(&srv, org, &jwt).await;
+    let (call_id, leg) = dial_and_answer(&srv, org, &jwt, "it").await;
+    let provider = srv.provider.clone().unwrap();
+
+    post_event(&srv, call_id, &leg, "dtmf", Some('9')).await;
+    assert!(provider
+        .commands()
+        .iter()
+        .any(|c| matches!(c, MockCommand::StopPlayback(l) if *l == leg)));
+    let (status, method): (String, Option<String>) =
+        sqlx::query_as("SELECT consent_status, consent_method FROM voip_calls WHERE id = $1")
+            .bind(call_id)
+            .fetch_one(&srv.pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "denied");
+    assert_eq!(method.as_deref(), Some("dtmf"));
+}
+
+#[tokio::test]
+async fn hanging_up_while_the_question_is_open_settles_consent_and_captures_nothing() {
+    // Before this, the status stayed `pending` for ever: the timeout sweep only looks at
+    // calls that are still live.
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing_with_capture(&srv, org, &jwt).await;
+    let (call_id, leg) = dial_and_answer(&srv, org, &jwt, "it").await;
+
+    post_event(&srv, call_id, &leg, "hangup", None).await;
+
+    let (status, method, rec, tr): (String, Option<String>, String, String) = sqlx::query_as(
+        "SELECT consent_status, consent_method, recording_status, transcription_status
+           FROM voip_calls WHERE id = $1",
+    )
+    .bind(call_id)
+    .fetch_one(&srv.pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "timeout", "nobody agreed, and it is terminal");
+    assert_eq!(method.as_deref(), Some("hangup"));
+    assert_eq!(rec, "none");
+    assert_eq!(tr, "none");
+}
+
+#[tokio::test]
 async fn a_refused_gate_still_opens_the_audio_path() {
     // Refusing a transcript is not refusing the call. The two people are still on the
     // telephone and are still being charged for a translation they must actually get.

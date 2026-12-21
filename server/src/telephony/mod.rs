@@ -1001,6 +1001,31 @@ pub trait TelephonyProvider: Send + Sync {
     /// Ask for DTMF. Digits arrive as [`ProviderEventKind::Dtmf`] webhooks.
     async fn gather(&self, leg: &LegId, cfg: GatherConfig) -> Result<(), ProviderError>;
 
+    /// Speak a prompt AND listen for a key in one command, so the speech ends the instant
+    /// a valid key is pressed.
+    ///
+    /// The default is the two-command sequence (`play` then `gather`), which is correct
+    /// everywhere but lets the announcement talk over the answer on a carrier whose `gather`
+    /// does not interrupt a playback already running — the 2026-12-21 retest: "I pressed 1
+    /// and the message kept going". A provider with a combined command overrides this.
+    async fn speak_and_gather(
+        &self,
+        leg: &LegId,
+        speak: PlayRequest,
+        cfg: GatherConfig,
+    ) -> Result<(), ProviderError> {
+        self.play(leg, speak).await?;
+        self.gather(leg, cfg).await
+    }
+
+    /// Stop whatever is being played into the leg. Idempotent: nothing playing is `Ok`.
+    ///
+    /// Called the moment a consent key arrives, as a belt to the combined command's braces.
+    /// The default is a no-op for a provider that cannot, or need not, stop playback.
+    async fn stop_playback(&self, _leg: &LegId) -> Result<(), ProviderError> {
+        Ok(())
+    }
+
     async fn start_recording(&self, leg: &LegId, cfg: RecordingConfig)
         -> Result<(), ProviderError>;
 

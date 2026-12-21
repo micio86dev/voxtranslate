@@ -57,6 +57,8 @@ pub enum MockCommand {
     StopMedia(LegId),
     Play(LegId, PlayRequest),
     Gather(LegId, GatherConfig),
+    /// A prompt that was cut short because the recipient answered.
+    StopPlayback(LegId),
     StartRecording(LegId, RecordingConfig),
     StopRecording(LegId),
     DeleteRecording(String),
@@ -533,6 +535,13 @@ impl TelephonyProvider for MockTelephonyProvider {
         self.lock()
             .commands
             .push(MockCommand::Gather(leg.clone(), cfg));
+        Ok(())
+    }
+
+    async fn stop_playback(&self, leg: &LegId) -> Result<(), ProviderError> {
+        self.lock()
+            .commands
+            .push(MockCommand::StopPlayback(leg.clone()));
         Ok(())
     }
 
