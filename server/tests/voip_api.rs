@@ -5366,6 +5366,236 @@ async fn a_call_nobody_answers_becomes_a_missed_call_rather_than_ringing_for_eve
     assert!(answered_by.is_none(), "a missed call has an answerer");
 }
 
+fn answered(srv: &Server, leg: &str) -> bool {
+    srv.provider
+        .as_ref()
+        .expect("mock")
+        .commands()
+        .iter()
+        .any(|c| matches!(c, voxtranslate_server::telephony::mock::MockCommand::Answer(l) if l.as_str() == leg))
+}
+
+fn hung_up(srv: &Server, leg: &str) -> bool {
+    srv.provider
+        .as_ref()
+        .expect("mock")
+        .commands()
+        .iter()
+        .any(|c| matches!(c, voxtranslate_server::telephony::mock::MockCommand::Hangup(l) if l.as_str() == leg))
+}
+
+#[tokio::test]
+async fn an_incoming_call_is_not_answered_until_a_person_picks_up() {
+    // An answered line stops ringing and starts the carrier's clock. A business nobody
+    // picks up must not pay for a connected call nobody was on.
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing(&srv, org, &jwt, 5).await;
+    let ours = inbound_number(&srv, org).await;
+    let leg = format!("leg-{}", Uuid::new_v4());
+
+    ring_us(&srv, &leg, &format!("+3932{:07}", rand_suffix()), &ours).await;
+    assert!(
+        !answered(&srv, &leg),
+        "the line was answered before anybody picked up"
+    );
+
+    let call_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM voip_calls WHERE $1 = ANY(provider_leg_ids)")
+            .bind(&leg)
+            .fetch_one(&srv.pool)
+            .await
+            .unwrap();
+    let res = client()
+        .post(format!(
+            "{}/api/business/organizations/{org}/voip/calls/{call_id}/answer",
+            base(&srv)
+        ))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(answered(&srv, &leg), "picking up did not connect the line");
+}
+
+#[tokio::test]
+async fn a_carrier_retry_of_the_same_incoming_call_does_not_create_or_ring_twice() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing(&srv, org, &jwt, 5).await;
+    let ours = inbound_number(&srv, org).await;
+    let leg = format!("leg-{}", Uuid::new_v4());
+    let from = format!("+3932{:07}", rand_suffix());
+
+    // Same leg, a fresh event id each time — exactly what a carrier retry looks like.
+    ring_us(&srv, &leg, &from, &ours).await;
+    ring_us(&srv, &leg, &from, &ours).await;
+
+    let n: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM voip_calls WHERE $1 = ANY(provider_leg_ids) AND direction = 'inbound'",
+    )
+    .bind(&leg)
+    .fetch_one(&srv.pool)
+    .await
+    .unwrap();
+    assert_eq!(n, 1, "a retried webhook created a second call");
+}
+
+#[tokio::test]
+async fn the_sweep_does_not_close_a_call_somebody_has_just_answered() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing(&srv, org, &jwt, 5).await;
+    let ours = inbound_number(&srv, org).await;
+    let leg = format!("leg-{}", Uuid::new_v4());
+    ring_us(&srv, &leg, &format!("+3932{:07}", rand_suffix()), &ours).await;
+
+    // Past its deadline AND claimed: the state the race leaves behind.
+    sqlx::query(
+        "UPDATE voip_calls SET answered_by = $2, user_id = $2,
+                ring_deadline_at = now() - interval '1 second'
+          WHERE $1 = ANY(provider_leg_ids)",
+    )
+    .bind(&leg)
+    .bind(owner)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+    voxtranslate_server::voip::inbound::sweep_unanswered(
+        &srv.state,
+        &srv.pool,
+        srv.provider.as_ref().expect("mock").as_ref(),
+        50,
+    )
+    .await
+    .unwrap();
+    assert!(!hung_up(&srv, &leg), "a live, answered call was hung up");
+}
+
+#[tokio::test]
+async fn a_call_nobody_picks_up_and_that_is_not_taken_as_a_message_is_never_answered() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing(&srv, org, &jwt, 5).await;
+    let ours = inbound_number(&srv, org).await;
+    let leg = format!("leg-{}", Uuid::new_v4());
+    ring_us(&srv, &leg, &format!("+3932{:07}", rand_suffix()), &ours).await;
+    // Routing says refuse; nobody answered; the deadline passed.
+    let number_id: Uuid = sqlx::query_scalar("SELECT id FROM voip_numbers WHERE e164 = $1")
+        .bind(&ours)
+        .fetch_one(&srv.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO voip_number_routing (number_id, org_id, ring_mode, no_answer_action)
+         VALUES ($1, $2, 'owners', 'refuse')
+         ON CONFLICT (number_id) DO UPDATE SET no_answer_action = 'refuse'",
+    )
+    .bind(number_id)
+    .bind(org)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE voip_calls SET ring_deadline_at = now() - interval '1 second' WHERE $1 = ANY(provider_leg_ids)")
+        .bind(&leg)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    voxtranslate_server::voip::inbound::sweep_unanswered(
+        &srv.state,
+        &srv.pool,
+        srv.provider.as_ref().expect("mock").as_ref(),
+        50,
+    )
+    .await
+    .unwrap();
+    assert!(hung_up(&srv, &leg), "the caller was not released");
+    assert!(!answered(&srv, &leg), "a refused call was connected first");
+}
+
+#[tokio::test]
+async fn after_hours_the_closed_action_decides_not_the_no_answer_routing() {
+    // The routing says voicemail (the default); the hours say refuse. A caller ringing at
+    // 3am must get what the OFFICE configured for being closed, and nothing else.
+    let Some(srv) = setup_recording().await else {
+        eprintln!("skipping — no DATABASE_URL");
+        return;
+    };
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing(&srv, org, &jwt, 5).await;
+    let ours = inbound_number(&srv, org).await;
+    let number_id: Uuid = sqlx::query_scalar("SELECT id FROM voip_numbers WHERE e164 = $1")
+        .bind(&ours)
+        .fetch_one(&srv.pool)
+        .await
+        .unwrap();
+    let now = chrono::Utc::now();
+    let open_at = ((now
+        .time()
+        .signed_duration_since(chrono::NaiveTime::MIN)
+        .num_minutes()
+        + 60)
+        % 1440) as i32;
+    sqlx::query(
+        "INSERT INTO voip_business_hours (number_id, org_id, timezone, opens_at, closes_at,
+                                          closed_action)
+         VALUES ($1, $2, 'UTC',
+                 ARRAY[$3,$3,$3,$3,$3,$3,$3]::int[], ARRAY[$4,$4,$4,$4,$4,$4,$4]::int[],
+                 'refuse')",
+    )
+    .bind(number_id)
+    .bind(org)
+    .bind(open_at)
+    .bind((open_at + 1) % 1440)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO voip_number_routing (number_id, org_id, ring_mode, no_answer_action)
+         VALUES ($1, $2, 'owners', 'voicemail')
+         ON CONFLICT (number_id) DO UPDATE SET no_answer_action = 'voicemail'",
+    )
+    .bind(number_id)
+    .bind(org)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+
+    // Recording ON at both levels, so voicemail WOULD be taken if the routing decided.
+    allow_recording(&srv, org).await;
+
+    let leg = format!("leg-{}", Uuid::new_v4());
+    ring_us(&srv, &leg, &format!("+3932{:07}", rand_suffix()), &ours).await;
+    voxtranslate_server::voip::inbound::sweep_unanswered(
+        &srv.state,
+        &srv.pool,
+        srv.provider.as_ref().expect("mock").as_ref(),
+        50,
+    )
+    .await
+    .unwrap();
+
+    assert!(hung_up(&srv, &leg), "the closed caller was not released");
+    assert!(!answered(&srv, &leg), "a closed office answered anyway");
+    let recording: String = sqlx::query_scalar(
+        "SELECT recording_status FROM voip_calls WHERE $1 = ANY(provider_leg_ids)",
+    )
+    .bind(&leg)
+    .fetch_one(&srv.pool)
+    .await
+    .unwrap();
+    assert_ne!(
+        recording, "pending",
+        "a message was taken despite closed_action=refuse"
+    );
+}
+
 // ---- analytics (spec 0117) -------------------------------------------------
 
 #[tokio::test]

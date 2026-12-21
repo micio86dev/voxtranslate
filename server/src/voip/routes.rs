@@ -1411,13 +1411,19 @@ pub async fn answer_inbound(
     let pool = require_pool(&state)?;
     require_role(pool, org_id, user.user_id, MEMBER).await?;
 
-    let room: Option<Option<String>> = sqlx::query_scalar(
+    let provider = provider(&state)?;
+    let claimed: Option<(Option<String>, Vec<String>)> = sqlx::query_as(
         "UPDATE voip_calls c
             SET answered_by = $3, ring_deadline_at = NULL, user_id = $3, updated_at = now()
           FROM call_sessions s
           WHERE c.id = $1 AND c.org_id = $2 AND c.session_id = s.id
             AND c.direction = 'inbound' AND c.answered_by IS NULL
-          RETURNING s.room",
+            -- Once the ring window has been given up on (`missed`) the call belongs to the
+            -- sweep: either hung up or taking a message. Claiming it then would race the
+            -- sweep's hangup, and a recording nobody stops.
+            AND c.missed = FALSE
+            AND c.status NOT IN ('completed', 'failed')
+          RETURNING s.room, c.provider_leg_ids",
     )
     .bind(call_id)
     .bind(org_id)
@@ -1426,12 +1432,63 @@ pub async fn answer_inbound(
     .await
     .map_err(db_err)?;
 
-    match room {
-        // Somebody else already took it, or it is over. Not an error — two colleagues
-        // reaching for the same ringing call is the normal case, not a fault.
-        None => Err(refuse(StatusCode::CONFLICT, "already_answered")),
-        Some(room) => Ok(Json(json!({ "room": room })).into_response()),
+    // Somebody else already took it, or it is over. Not an error — two colleagues reaching
+    // for the same ringing call is the normal case, not a fault.
+    let Some((room, legs)) = claimed else {
+        return Err(refuse(StatusCode::CONFLICT, "already_answered"));
+    };
+
+    // The carrier line is answered only now, by the person who picked up: until this point
+    // the caller has heard ringing and nobody has been billed for a connected call.
+    for leg in &legs {
+        let leg_id = crate::telephony::LegId::new(leg.clone());
+        if let Err(e) = provider.answer(&leg_id).await {
+            // The caller may have hung up while it rang, or the carrier refused. Give the
+            // claim back so the sweep still sees an unanswered call and closes it, rather
+            // than leaving a call recorded as picked up that was never connected.
+            tracing::warn!(call = %call_id, "inbound answer failed: {e:?}");
+            if let Err(re) = sqlx::query(
+                "UPDATE voip_calls
+                    SET answered_by = NULL, user_id = NULL,
+                        ring_deadline_at = now() + interval '5 seconds'
+                  WHERE id = $1 AND org_id = $2",
+            )
+            .bind(call_id)
+            .bind(org_id)
+            .execute(pool)
+            .await
+            {
+                // Without this the call has an answerer and no line: nothing would ever
+                // close it. Loud, because only a human can untangle it.
+                tracing::error!(call = %call_id, "could not release the claim after a failed answer: {re}");
+            }
+            return Err(refuse(StatusCode::BAD_GATEWAY, "answer_failed"));
+        }
     }
+
+    // Tell the caller what this call is, now that it is connected: the same notice an
+    // outbound recipient hears. Best effort — the conversation does not wait on it, and a
+    // failed announcement already means capture is not started (`Delivery::NotAnnounced`).
+    if let Ok(Some(row)) = crate::voip::disclosure::load(pool, call_id).await {
+        let plan = row.plan();
+        for leg in &legs {
+            let leg_id = crate::telephony::LegId::new(leg.clone());
+            if let Err(e) = crate::voip::disclosure::deliver(
+                pool,
+                provider,
+                call_id,
+                &leg_id,
+                &plan,
+                crate::voip::consent::RefusedAction::ContinueUnrecorded,
+            )
+            .await
+            {
+                tracing::warn!(call = %call_id, "inbound disclosure failed: {e}");
+            }
+        }
+    }
+
+    Ok(Json(json!({ "room": room })).into_response())
 }
 
 /// `POST …/voip/calls/{id}/hangup`.
