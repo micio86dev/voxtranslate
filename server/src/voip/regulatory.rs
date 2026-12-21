@@ -2286,7 +2286,7 @@ mod tests {
         .unwrap();
 
         let reclaimed = reclaim_stale_groups(&pool).await.unwrap();
-        assert_eq!(reclaimed, 1);
+        assert!(reclaimed >= 1, "reclaimed {reclaimed}");
 
         let rows: i64 =
             sqlx::query_scalar("SELECT count(*) FROM voip_requirement_groups WHERE id = $1")
@@ -2321,8 +2321,10 @@ mod tests {
         .await
         .unwrap();
 
-        let reclaimed = reclaim_stale_groups(&pool).await.unwrap();
-        assert_eq!(reclaimed, 0);
+        // The sweep is deployment-wide and the test database is shared, so another test's
+        // (or an earlier run's) stale claim may legitimately be reclaimed here. What this
+        // test owns is that THIS org's fresh claim survives, asserted below.
+        reclaim_stale_groups(&pool).await.unwrap();
 
         let rows: i64 =
             sqlx::query_scalar("SELECT count(*) FROM voip_requirement_groups WHERE org_id = $1")

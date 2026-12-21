@@ -157,6 +157,46 @@ pub async fn summary(
     .await
     .map_err(db_err)?;
 
+    // How calls ENDED and how consent went: the dimensions a "why did it fail" or "do
+    // recipients accept the recording notice" question needs. All from stored facts
+    // (hangup cause, failure reason, consent status and method), never inferred.
+    let by_outcome = bucket(
+        "SELECT COALESCE(NULLIF(hangup_cause, ''), NULLIF(failure_reason, ''), status) AS label,
+                count(*)::bigint AS calls,
+                COALESCE(sum(credits_consumed), 0)::bigint AS credits
+           FROM voip_calls
+          WHERE org_id = $1 AND started_at >= now() - make_interval(days => $2::int)
+          GROUP BY 1 ORDER BY calls DESC LIMIT 10",
+    )
+    .await
+    .map_err(db_err)?;
+
+    let by_consent = bucket(
+        "SELECT consent_status || COALESCE(' / ' || consent_method, '') AS label,
+                count(*)::bigint AS calls,
+                COALESCE(sum(credits_consumed), 0)::bigint AS credits
+           FROM voip_calls
+          WHERE org_id = $1 AND started_at >= now() - make_interval(days => $2::int)
+            AND consent_status <> 'not_required'
+          GROUP BY 1 ORDER BY calls DESC",
+    )
+    .await
+    .map_err(db_err)?;
+
+    // Whether the carrier's cost has been matched to each call. Counts only, so the
+    // customer sees that the books are open without seeing what the carrier charged.
+    let cost_open: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM voip_calls
+          WHERE org_id = $1 AND started_at >= now() - make_interval(days => $2::int)
+            AND status = 'completed' AND duration_seconds > 0
+            AND actual_provider_cost_usd IS NULL",
+    )
+    .bind(org_id)
+    .bind(days as i32)
+    .fetch_one(pool)
+    .await
+    .map_err(db_err)?;
+
     // The ledger, not the calls. `credits_consumed` on a call is what the CALL metered;
     // this is what the organisation actually paid — holds NET of the refund of what a
     // call did not use (`voip_hold_release`, a positive amount) — and it includes the number purchases
@@ -185,6 +225,9 @@ pub async fn summary(
         "by_language": by_language,
         "by_tier": by_tier,
         "by_project": by_project,
+        "by_outcome": by_outcome,
+        "by_consent": by_consent,
+        "calls_awaiting_carrier_match": cost_open,
         "calls_by_day": by_day,
         "telephony_credits_spent": telephony_spend,
     }))

@@ -1197,13 +1197,31 @@ pub async fn warn_on_rate_deck(pool: &Pool, provider: &str, max_age_secs: i64) {
 /// is not one. This puts the real shape in the deployment's own log, read-only and with no
 /// value in it, so the parser that follows is written against evidence.
 pub async fn log_usage_shape(provider: std::sync::Arc<dyn crate::telephony::TelephonyProvider>) {
-    match provider.probe_usage_reports().await {
-        Ok(shape) => tracing::info!(
-            options = ?shape.options,
-            fields = ?shape.fields,
-            "voip usage-report shape (names and types only)"
-        ),
-        Err(e) => tracing::warn!("voip usage-report probe did not answer: {e}"),
+    // Re-asked on a timer until a RECORD has been seen. An account with no traffic answers
+    // with pagination metadata only, which says nothing about a call's cost fields; the shape
+    // that matters appears after the first real call, so a boot-time-only probe would never
+    // see it. Bounded: a day of half-hourly attempts, then it stops asking.
+    for attempt in 0..48u32 {
+        match provider.probe_usage_reports().await {
+            Ok(shape) => {
+                let has_record = shape
+                    .fields
+                    .iter()
+                    .any(|(name, _)| !name.starts_with("meta."));
+                tracing::info!(
+                    options = ?shape.options,
+                    fields = ?shape.fields,
+                    has_record,
+                    attempt,
+                    "voip usage-report shape (names and types only)"
+                );
+                if has_record {
+                    return;
+                }
+            }
+            Err(e) => tracing::warn!("voip usage-report probe did not answer: {e}"),
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(30 * 60)).await;
     }
 }
 
