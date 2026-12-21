@@ -1113,8 +1113,14 @@ const ENDING_GRACE_SECS: i64 = 180;
 /// long since stopped the clock. The call DID connect (`answered_at` is set), so it is
 /// completed and billed for the time it was answered, never released for free.
 pub async fn close_stuck_ending_calls(pool: &Pool, limit: i64) -> Result<Vec<Uuid>, sqlx::Error> {
-    let rows: Vec<(Uuid, Uuid, Option<Decimal>, chrono::DateTime<Utc>)> = sqlx::query_as(
-        "SELECT id, session_id, quoted_price_per_min, answered_at
+    let rows: Vec<(
+        Uuid,
+        Uuid,
+        Option<Decimal>,
+        chrono::DateTime<Utc>,
+        chrono::DateTime<Utc>,
+    )> = sqlx::query_as(
+        "SELECT id, session_id, quoted_price_per_min, answered_at, updated_at
            FROM voip_calls
           WHERE status = 'ending' AND answered_at IS NOT NULL
             AND updated_at < now() - make_interval(secs => $1)
@@ -1127,9 +1133,12 @@ pub async fn close_stuck_ending_calls(pool: &Pool, limit: i64) -> Result<Vec<Uui
     .await?;
 
     let mut closed = Vec::new();
-    for (call_id, session_id, price, answered_at) in rows {
+    for (call_id, session_id, price, answered_at, ending_since) in rows {
         let mut tx = pool.begin().await?;
-        let now = Utc::now();
+        // The call ended when we asked for the hangup (the row has not moved since), not
+        // when this sweep noticed: billing to the sweep clock would charge the customer
+        // for the grace period and the sweep interval on top of the real call.
+        let now = ending_since.max(answered_at);
         let duration = (now - answered_at).num_seconds().max(0) as i32;
         // Guarded on the state, so a hangup webhook that lands meanwhile wins and this
         // becomes a no-op rather than a second settlement.
@@ -1140,7 +1149,7 @@ pub async fn close_stuck_ending_calls(pool: &Pool, limit: i64) -> Result<Vec<Uui
                     hangup_cause = COALESCE(hangup_cause, 'unreported'),
                     transcription_status = CASE WHEN transcription_status = 'live'
                                                 THEN 'ready' ELSE transcription_status END,
-                    updated_at = $2
+                    updated_at = now()
               WHERE id = $1 AND status = 'ending'",
         )
         .bind(call_id)
@@ -1954,10 +1963,12 @@ mod tests {
         reservation::reserve(&f.pool, f.org, f.call, f.session, None, 300)
             .await
             .unwrap();
-        // Answered 2 minutes ago, hangup requested, and the provider's hangup webhook lost.
+        // Answered 12 minutes ago, hangup requested 10 minutes ago (so a 2-minute call),
+        // and the provider's hangup webhook lost. Billing runs to the hangup request, never
+        // to this sweep: the 10 silent minutes are not the customer's to pay for.
         sqlx::query(
             "UPDATE voip_calls SET status = 'ending',
-                 answered_at = now() - interval '120 seconds',
+                 answered_at = now() - interval '12 minutes',
                  updated_at = now() - interval '10 minutes'
              WHERE id = $1",
         )

@@ -2131,7 +2131,39 @@ async fn an_org_default_tier_a_phone_cannot_run_is_set_aside_and_reported() {
     assert_eq!(q["engine_id"], "standard");
     assert_eq!(q["ignored_default_engine"], "cartesia");
 
-    // And the settings endpoint refuses to store one from now on.
+    // Resending the stored value unchanged on an unrelated save is NOT refused: an org that
+    // already holds such a default must not be locked out of every other setting.
+    let body = json!({
+        "enabled": true,
+        "home_country": "IT",
+        "max_concurrent_per_user": 5,
+        "max_concurrent_per_org": 5,
+        "transcription_enabled": false,
+        "default_engine_id": "cartesia",
+    });
+    let settings_url = format!(
+        "{}/settings",
+        dial_url(&srv, org).trim_end_matches("/calls")
+    );
+    let kept = client()
+        .put(&settings_url)
+        .bearer_auth(&jwt)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        kept.status(),
+        StatusCode::OK,
+        "an unchanged default is kept"
+    );
+
+    // Moving to another phone-incapable tier from a different stored value is refused.
+    sqlx::query("UPDATE voip_org_settings SET default_engine_id = NULL WHERE org_id = $1")
+        .bind(org)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
     let res = client()
         .put(format!(
             "{}/settings",
