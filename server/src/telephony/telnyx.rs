@@ -38,8 +38,8 @@ use super::{
     ProviderEventKind, ProviderMetadata, ProviderNumberId, PurchaseRequest, PurchasedNumber,
     RecordingConfig, RecordingDownloadUrl, RequirementGroup, RequirementGroupId, RequirementKind,
     RequirementQuery, RequirementSpec, RequirementsStatus, SipConnection, SubOrderId,
-    SubOrderState, TelephonyProvider, UploadedDocument, VerificationStart, VerificationState,
-    WebhookError, WebhookHeaders, E164,
+    SubOrderState, TelephonyProvider, UploadedDocument, UsageShape, VerificationStart,
+    VerificationState, WebhookError, WebhookHeaders, E164,
 };
 use rust_decimal::Decimal;
 
@@ -1143,6 +1143,48 @@ fn normalise(body: &[u8]) -> Result<ProviderEvent, WebhookError> {
 // take. When Telnyx publishes a real endpoint, `the_rate_deck_is_still_not_available_over_the_api`
 // starts failing and says so.
 
+/// Every JSON object key in `v`, sorted and deduplicated. Keys only — never a value.
+fn collect_names(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::Object(m) => {
+            for (k, x) in m {
+                out.push(k.clone());
+                collect_names(x, out);
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|x| collect_names(x, out)),
+        _ => {}
+    }
+    out.sort();
+    out.dedup();
+}
+
+/// `(path, json type)` for every leaf of `v`. Arrays collapse to `[]` and are sampled by
+/// their first element, so the output is bounded by the schema, not by the data.
+fn shape_of(v: &Value, path: &str, out: &mut Vec<(String, &'static str)>) {
+    match v {
+        Value::Object(m) => {
+            for (k, x) in m {
+                let p = if path.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{path}.{k}")
+                };
+                shape_of(x, &p, out);
+            }
+        }
+        Value::Array(a) => {
+            if let Some(first) = a.first() {
+                shape_of(first, &format!("{path}[]"), out);
+            }
+        }
+        Value::String(_) => out.push((path.to_string(), "string")),
+        Value::Number(_) => out.push((path.to_string(), "number")),
+        Value::Bool(_) => out.push((path.to_string(), "bool")),
+        Value::Null => out.push((path.to_string(), "null")),
+    }
+}
+
 #[async_trait]
 impl TelephonyProvider for TelnyxProvider {
     fn metadata(&self) -> &ProviderMetadata {
@@ -1359,6 +1401,29 @@ impl TelephonyProvider for TelnyxProvider {
     /// every call refuse with `rate_unavailable` for a reason no log explains. This way
     /// the failure names itself, and the day Telnyx publishes a real endpoint the live
     /// test starts failing and says so.
+    /// `GET /v2/detail_records/options` and a one-row `GET /v2/detail_records`, both for
+    /// `record_type=sip-trunking`. Read-only; only the SHAPE leaves this function.
+    async fn probe_usage_reports(&self) -> Result<UsageShape, ProviderError> {
+        let rt = (
+            "filter[record_type]".to_string(),
+            "sip-trunking".to_string(),
+        );
+        let mut out = UsageShape::default();
+        if let Some(v) = self
+            .get_json("/v2/detail_records/options", std::slice::from_ref(&rt))
+            .await?
+        {
+            let mut names = Vec::new();
+            collect_names(&v, &mut names);
+            out.options = names;
+        }
+        let q = vec![rt, ("page[size]".to_string(), "1".to_string())];
+        if let Some(v) = self.get_json("/v2/detail_records", &q).await? {
+            shape_of(&v, "", &mut out.fields);
+        }
+        Ok(out)
+    }
+
     async fn fetch_rate_deck(&self) -> Result<Vec<Rate>, ProviderError> {
         Err(ProviderError::Unsupported {
             operation: "fetch a rate deck over the API — import the downloaded deck with \
@@ -1855,6 +1920,42 @@ pub fn speak_language(lang: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_usage_shape_carries_names_and_types_but_never_a_value() {
+        let v = serde_json::json!({
+            "data": [{"to": "+34612345678", "cost": "0.0233", "billed_sec": 61, "ok": true, "x": null}],
+            "meta": {"total_results": 1}
+        });
+        let mut out = Vec::new();
+        super::shape_of(&v, "", &mut out);
+        let paths: Vec<&str> = out.iter().map(|(p, _)| p.as_str()).collect();
+        assert!(paths.contains(&"data[].to") && paths.contains(&"data[].cost"));
+        assert!(out.contains(&("data[].billed_sec".to_string(), "number")));
+        let dump = format!("{out:?}");
+        for secret in ["+34612345678", "0.0233", "61"] {
+            assert!(
+                !dump.contains(secret),
+                "a value leaked into the shape: {secret}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_array_is_sampled_by_its_first_element_so_the_shape_is_bounded() {
+        let v = serde_json::json!({"data": [{"a": 1}, {"b": 2}, {"c": 3}]});
+        let mut out = Vec::new();
+        super::shape_of(&v, "", &mut out);
+        assert_eq!(out, vec![("data[].a".to_string(), "number")]);
+    }
+
+    #[test]
+    fn option_names_are_keys_only_sorted_and_deduplicated() {
+        let v = serde_json::json!({"data": {"filters": {"cost": "secret-1", "to": 1}, "cost": 2}});
+        let mut out = Vec::new();
+        super::collect_names(&v, &mut out);
+        assert_eq!(out, vec!["cost", "data", "filters", "to"]);
+    }
+
     use super::*;
     use crate::telephony::MediaCodec;
     use bytes::Bytes;
