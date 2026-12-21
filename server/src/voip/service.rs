@@ -458,11 +458,30 @@ pub fn provider_cost(
     }
 }
 
+/// What the rate lookup found, kept beside the price so a refusal can say WHY.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RateDetail {
+    pub outcome: RateOutcome,
+    pub matched_prefix: Option<String>,
+    pub age_secs: Option<i64>,
+}
+
+impl Default for RateDetail {
+    fn default() -> Self {
+        Self {
+            outcome: RateOutcome::NoRow,
+            matched_prefix: None,
+            age_secs: None,
+        }
+    }
+}
+
 /// Everything the decision needs, loaded once.
 pub struct DialWorld {
     pub org: OrgSettings,
     pub global: GlobalPolicy,
     pub rate: Option<Rate>,
+    pub rate_detail: RateDetail,
     pub route_validated: bool,
     pub live_user: i32,
     pub live_org: i32,
@@ -481,10 +500,16 @@ pub async fn load_world(
 ) -> Result<DialWorld, sqlx::Error> {
     let (live_user, live_org, live_global) = live_counts(pool, org_id, user_id).await?;
     let org = load_org_settings(pool, org_id).await?;
+    let looked = lookup_rate_detailed(pool, &cfg.provider, dest, origin_digits, cfg).await?;
     Ok(DialWorld {
         org,
         global: global_policy(cfg),
-        rate: lookup_rate(pool, &cfg.provider, dest, origin_digits, cfg).await?,
+        rate_detail: RateDetail {
+            outcome: looked.outcome,
+            matched_prefix: looked.matched_prefix,
+            age_secs: looked.age_secs,
+        },
+        rate: looked.rate,
         route_validated: route_validated(pool, &cfg.provider, dest).await?,
         live_user,
         live_org,
@@ -917,6 +942,37 @@ pub fn check_and_quote(
     );
     policy::check(&ctx).map_err(VoipError::Refused)?;
     build_quote(cfg, world, engine, intent, estimated_minutes)
+}
+
+/// The specific cause behind a refusal, when we can name one (admin diagnostics).
+#[allow(clippy::too_many_arguments)]
+pub fn refusal_detail(
+    err: &VoipError,
+    world: &DialWorld,
+    dest: &E164,
+    subscription_active: bool,
+    org_in_rollout_list: bool,
+    tier_supports_eu_only: bool,
+    provider_eu_telephony: bool,
+) -> Option<&'static str> {
+    match err {
+        VoipError::Refused(FailureReason::RateUnavailable) => Some(match world.rate_detail.outcome {
+            RateOutcome::Expired => "rate_expired",
+            _ => "rate_missing",
+        }),
+        VoipError::Refused(FailureReason::DestinationNotAllowed) => {
+            let ctx = dial_context(
+                dest,
+                world,
+                subscription_active,
+                org_in_rollout_list,
+                tier_supports_eu_only,
+                provider_eu_telephony,
+            );
+            policy::refusal_detail(&ctx)
+        }
+        _ => None,
+    }
 }
 
 /// Clamp the reservation horizon to something the call can actually reach.
@@ -1462,6 +1518,7 @@ mod tests {
             org: OrgSettings::default_for_new_org(),
             global: global_policy(&c),
             rate: Some(rate("0.02")),
+            rate_detail: RateDetail::default(),
             route_validated: false,
             live_user: 0,
             live_org: 0,
@@ -1590,6 +1647,7 @@ mod tests {
             org: OrgSettings::default_for_new_org(),
             global: global_policy(&c),
             rate: None,
+            rate_detail: RateDetail::default(),
             route_validated: false,
             live_user: 0,
             live_org: 0,

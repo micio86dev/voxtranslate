@@ -151,6 +151,62 @@ pub fn check(ctx: &DialContext<'_>) -> Result<(), FailureReason> {
     Ok(())
 }
 
+/// WHY `check` said `DestinationNotAllowed`, as a stable machine code for admins.
+///
+/// `FailureReason::DestinationNotAllowed` is a wire contract the consumer app and the
+/// dashboard both localise, so the reason stays and this adds the specific cause beside it
+/// (an expired subscription used to read as "this destination is not permitted").
+/// Mirrors the order of `check`: entitlement first, then destination, then China.
+pub fn refusal_detail(ctx: &DialContext<'_>) -> Option<&'static str> {
+    let in_stage = match ctx.global.rollout_stage {
+        RolloutStage::Disabled => return Some("rollout_disabled"),
+        RolloutStage::Internal | RolloutStage::Beta => ctx.org_in_rollout_list,
+        RolloutStage::Business | RolloutStage::Ga => ctx.subscription_active,
+    };
+    if !in_stage {
+        return Some(match ctx.global.rollout_stage {
+            RolloutStage::Internal | RolloutStage::Beta => "not_in_rollout_list",
+            _ => "subscription_inactive",
+        });
+    }
+    if !ctx.org.enabled {
+        return Some("org_disabled");
+    }
+    if !ctx.subscription_active {
+        return Some("subscription_inactive");
+    }
+    let region = ctx.destination.region();
+    if contains(&ctx.global.blocked_countries, region) {
+        return Some("country_blocked_globally");
+    }
+    if contains(&ctx.org.blocked_countries, region) {
+        return Some("country_blocked_by_org");
+    }
+    if !ctx.global.allowed_countries.is_empty() && !contains(&ctx.global.allowed_countries, region)
+    {
+        return Some("country_not_in_global_allowlist");
+    }
+    if !ctx.org.allowed_countries.is_empty() && !contains(&ctx.org.allowed_countries, region) {
+        return Some("country_not_in_org_allowlist");
+    }
+    if let Some(home) = ctx.org_country {
+        if !home.eq_ignore_ascii_case(region)
+            && (!ctx.global.allow_international || !ctx.org.allow_international)
+        {
+            return Some("international_disabled");
+        }
+    }
+    if region == "CN" {
+        if !ctx.global.china_enabled {
+            return Some("china_disabled");
+        }
+        if ctx.global.china_require_validated_route && !ctx.route_validated {
+            return Some("china_route_unvalidated");
+        }
+    }
+    None
+}
+
 /// May this organization use the feature at all?
 fn entitlement(ctx: &DialContext<'_>) -> Result<(), FailureReason> {
     let allowed_by_stage = match ctx.global.rollout_stage {
@@ -623,6 +679,23 @@ mod tests {
     }
 
     // ---- price (R4, R5) -------------------------------------------------------
+
+    #[test]
+    fn an_expired_subscription_is_named_as_such_not_as_a_destination() {
+        let f = Fx::new();
+        let mut c = f.ctx();
+        c.subscription_active = false;
+        assert_eq!(check(&c), Err(FailureReason::DestinationNotAllowed));
+        assert_eq!(refusal_detail(&c), Some("subscription_inactive"));
+    }
+
+    #[test]
+    fn a_blocked_destination_keeps_its_own_detail() {
+        let mut f = Fx::new();
+        f.org.blocked_countries = vec!["IT".into()];
+        assert_eq!(check(&f.ctx()), Err(FailureReason::DestinationNotAllowed));
+        assert_eq!(refusal_detail(&f.ctx()), Some("country_blocked_by_org"));
+    }
 
     #[test]
     fn no_rate_means_no_call() {

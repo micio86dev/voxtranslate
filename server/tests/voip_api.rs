@@ -1048,6 +1048,13 @@ async fn an_org_without_a_live_subscription_still_cannot_dial() {
     );
     let body: Value = res.json().await.unwrap();
     assert_eq!(body["error"], json!("destination_not_allowed"));
+    // The wire code is unchanged for the dialers, but an admin can now tell this was the
+    // subscription and not the destination.
+    assert_eq!(body["reason_detail"], json!("subscription_inactive"));
+    assert!(
+        body["balance_credits"].is_i64(),
+        "a refusal must still carry the balance: {body}"
+    );
 }
 
 #[tokio::test]
@@ -1111,6 +1118,48 @@ async fn a_destination_with_no_rate_is_refused_rather_than_priced() {
     assert_eq!(res.status(), StatusCode::PAYMENT_REQUIRED);
     let body: Value = res.json().await.unwrap();
     assert_eq!(body["error"], json!("rate_unavailable"));
+    assert_eq!(body["reason_detail"], json!("rate_missing"));
+    assert!(
+        body["balance_credits"].is_i64(),
+        "credits must show even when the price is unavailable: {body}"
+    );
+}
+
+#[tokio::test]
+async fn diagnostics_explain_a_missing_price_and_never_place_a_call() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+
+    client()
+        .put(format!(
+            "{}/api/business/organizations/{org}/voip/settings",
+            base(&srv)
+        ))
+        .bearer_auth(&jwt)
+        .json(&json!({ "enabled": true, "home_country": "IT" }))
+        .send()
+        .await
+        .unwrap();
+
+    let res = client()
+        .get(format!(
+            "{}/api/business/organizations/{org}/voip/diagnostics",
+            base(&srv)
+        ))
+        .query(&[("to", "+263771234567")])
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["country"], json!("ZW"));
+    assert_eq!(body["rate"]["outcome"], json!("NoRow"));
+    assert!(body["balance_credits"].is_i64(), "{body}");
+    assert!(body["permission"]["subscription_active"].is_boolean(), "{body}");
+    // The number itself is masked, as in `quote`.
+    assert!(!body["destination"].as_str().unwrap().contains("771234567"));
 }
 
 // ---- concurrency caps (R6) ------------------------------------------------

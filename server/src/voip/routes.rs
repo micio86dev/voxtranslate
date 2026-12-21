@@ -68,6 +68,10 @@ pub fn routes() -> Router<AppState> {
             get(voip_analytics::summary),
         )
         .route(
+            "/api/business/organizations/{org_id}/voip/diagnostics",
+            get(diagnostics),
+        )
+        .route(
             "/api/business/organizations/{org_id}/voip/settings",
             get(get_settings).put(put_settings),
         )
@@ -200,6 +204,25 @@ async fn check_project(
     Ok(())
 }
 
+/// A refusal that also tells the admin WHY and what the org can still spend.
+///
+/// `error` stays the stable code both dialers localise. `reason_detail` is the specific
+/// cause (`subscription_inactive`, `rate_expired`…) and `balance_credits` is sent even on a
+/// refusal, so the dialer never has to show a dash for credits the org plainly has.
+fn refusal_response(e: VoipError, detail: Option<&'static str>, balance: Option<i32>) -> Response {
+    let code = e.code();
+    let status = err_response(e).status();
+    (
+        status,
+        Json(json!({
+            "error": code,
+            "reason_detail": detail,
+            "balance_credits": balance,
+        })),
+    )
+        .into_response()
+}
+
 fn err_response(e: VoipError) -> Response {
     if matches!(e, VoipError::Refused(_)) {
         // Counted apart from `failed`: a rising refusal rate is usually a customer hitting
@@ -321,6 +344,17 @@ pub async fn quote(
         .await
         .map_err(db_err)?;
 
+    // Read BEFORE the gate, so a refusal can still carry it: the dialer used to print "—"
+    // for the org's credits whenever a quote was refused. The caller is already a member of
+    // this org (`require_role`), so this tells them nothing they could not see anyway.
+    let balance: i32 =
+        sqlx::query_scalar("SELECT credits_balance FROM organizations WHERE id = $1")
+            .bind(org_id)
+            .fetch_one(pool)
+            .await
+            .map_err(db_err)?;
+    let in_rollout = cfg.beta_org_ids.iter().any(|id| id == &org_id.to_string());
+
     let q = service::check_and_quote(
         cfg,
         &world,
@@ -328,14 +362,25 @@ pub async fn quote(
         engine.metadata(),
         intent,
         subscription_active,
-        cfg.beta_org_ids.iter().any(|id| id == &org_id.to_string()),
+        in_rollout,
         // No tier can guarantee EU-only processing today; see docs/voip-data-flow.md.
         // Sourced here rather than hardcoded deeper so it flips in one place.
         false,
         provider.metadata().eu_telephony,
         minutes,
     )
-    .map_err(err_response)?;
+    .map_err(|e| {
+        let detail = service::refusal_detail(
+            &e,
+            &world,
+            &dest,
+            subscription_active,
+            in_rollout,
+            false,
+            provider.metadata().eu_telephony,
+        );
+        refusal_response(e, detail, Some(balance))
+    })?;
 
     // AFTER the policy gate, never before it. `policy::check` puts entitlement first so a
     // prober learns their organisation is not entitled before they learn anything else;
@@ -361,13 +406,6 @@ pub async fn quote(
         .await?;
     }
 
-    let balance: i32 =
-        sqlx::query_scalar("SELECT credits_balance FROM organizations WHERE id = $1")
-            .bind(org_id)
-            .fetch_one(pool)
-            .await
-            .map_err(db_err)?;
-
     let disclosure = consent::plan(
         world.org.consent_policy,
         intent,
@@ -390,6 +428,119 @@ pub async fn quote(
         "transcription": intent.transcription,
         "consent_policy": world.org.consent_policy.as_str(),
         "disclosure_language": disclosure.body.map(|_| disclosure.language.clone()),
+    }))
+    .into_response())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DiagnosticsQuery {
+    /// The destination to explain, E.164.
+    to: String,
+}
+
+/// `GET …/voip/diagnostics?to=+34…` (admin+) — why would a call to this number be refused?
+///
+/// Runs exactly what `quote` runs, but reports every layer instead of stopping at the
+/// first: entitlement, destination permission, the rate row that matched (and how old it
+/// is), the state of the deck, the caller numbers, and the credits. Places no call and
+/// reserves nothing, so it is the safe way to check a destination after fixing the deck.
+pub async fn diagnostics(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(org_id): Path<Uuid>,
+    Query(q): Query<DiagnosticsQuery>,
+) -> Result<Response, Response> {
+    let pool = require_pool(&state)?;
+    require_role(pool, org_id, user.user_id, ADMIN).await?;
+    let cfg = cfg(&state)?;
+    let provider = provider(&state)?;
+
+    let dest = E164::parse(&q.to).map_err(|e| err_response(VoipError::BadNumber(e)))?;
+    let origin = origin_digits(
+        pool,
+        org_id,
+        None,
+        provider.metadata().default_caller_id.as_deref(),
+    )
+    .await
+    .map_err(db_err)?;
+    let world = service::load_world(pool, cfg, org_id, user.user_id, &dest, origin.as_deref())
+        .await
+        .map_err(db_err)?;
+    let subscription_active = crate::business::credits::org_subscription_active(pool, org_id)
+        .await
+        .map_err(db_err)?;
+    let in_rollout = cfg.beta_org_ids.iter().any(|id| id == &org_id.to_string());
+
+    let ctx = service::dial_context(
+        &dest,
+        &world,
+        subscription_active,
+        in_rollout,
+        false,
+        provider.metadata().eu_telephony,
+    );
+    let permission = crate::voip::policy::check(&ctx);
+    let permission_detail = crate::voip::policy::refusal_detail(&ctx);
+
+    let number_type: Option<String> = match &world.rate_detail.matched_prefix {
+        Some(prefix) => sqlx::query_scalar(
+            "SELECT number_type FROM voip_rates WHERE provider = $1 AND prefix = $2 LIMIT 1",
+        )
+        .bind(&cfg.provider)
+        .bind(prefix)
+        .fetch_optional(pool)
+        .await
+        .map_err(db_err)?,
+        None => None,
+    };
+
+    let deck = service::rate_deck_health(pool, &cfg.provider)
+        .await
+        .map_err(db_err)?;
+    let numbers: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT status, count(*) FROM voip_numbers WHERE org_id = $1 GROUP BY status",
+    )
+    .bind(org_id)
+    .fetch_all(pool)
+    .await
+    .map_err(db_err)?;
+    let balance: i32 =
+        sqlx::query_scalar("SELECT credits_balance FROM organizations WHERE id = $1")
+            .bind(org_id)
+            .fetch_one(pool)
+            .await
+            .map_err(db_err)?;
+
+    let rate = world.rate.as_ref();
+    Ok(Json(json!({
+        "destination": dest.masked(),
+        "country": dest.region(),
+        "number_type": number_type,
+        "permission": {
+            "allowed": permission.is_ok(),
+            "reason": permission.err().map(|r| r.as_str()),
+            "detail": permission_detail,
+            "subscription_active": subscription_active,
+            "org_enabled": world.org.policy.enabled,
+        },
+        "rate": {
+            "outcome": format!("{:?}", world.rate_detail.outcome),
+            "matched_prefix": world.rate_detail.matched_prefix,
+            "age_secs": world.rate_detail.age_secs,
+            "origination": rate.map(|r| r.origination.clone()),
+            "cost_per_minute": rate.map(|r| r.cost_per_minute),
+            "stale": rate.map(|r| r.stale),
+            "origin_known": origin.is_some(),
+        },
+        "deck": deck.map(|(rows, age)| json!({
+            "rows": rows,
+            "age_secs": age.num_seconds(),
+            "fresh_max_secs": cfg.rate_max_age_secs,
+            "stale_max_secs": cfg.rate_stale_max_age_secs,
+        })),
+        "numbers_by_status": numbers.into_iter().collect::<std::collections::BTreeMap<_, _>>(),
+        "balance_credits": balance,
     }))
     .into_response())
 }
@@ -484,6 +635,14 @@ pub async fn dial(
         .await
         .map_err(db_err)?;
 
+    let balance: i32 =
+        sqlx::query_scalar("SELECT credits_balance FROM organizations WHERE id = $1")
+            .bind(org_id)
+            .fetch_one(pool)
+            .await
+            .map_err(db_err)?;
+    let in_rollout = cfg.beta_org_ids.iter().any(|id| id == &org_id.to_string());
+
     let q = service::check_and_quote(
         cfg,
         &world,
@@ -491,12 +650,23 @@ pub async fn dial(
         engine.metadata(),
         intent,
         subscription_active,
-        cfg.beta_org_ids.iter().any(|id| id == &org_id.to_string()),
+        in_rollout,
         false,
         provider.metadata().eu_telephony,
         minutes,
     )
-    .map_err(err_response)?;
+    .map_err(|e| {
+        let detail = service::refusal_detail(
+            &e,
+            &world,
+            &dest,
+            subscription_active,
+            in_rollout,
+            false,
+            provider.metadata().eu_telephony,
+        );
+        refusal_response(e, detail, Some(balance))
+    })?;
 
     let created = service::dial(
         pool,
