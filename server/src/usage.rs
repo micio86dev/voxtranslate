@@ -243,6 +243,17 @@ pub async fn run_usage_meter(
     }
 }
 
+/// Whether a guest has already used up its cumulative speaking allowance. `false` when no
+/// cap applies (signed in, sponsored, or no cap configured). The server asks this before it
+/// lets a guest start speaking again, so a client that ignores `balance_exhausted` cannot
+/// keep a translation session open or earn a fresh interval by re-starting.
+pub fn guest_cap_reached(cap_secs: Option<u64>, spent: Option<&Arc<AtomicU64>>) -> bool {
+    match (cap_secs, spent) {
+        (Some(cap), Some(spent)) => spent.load(Ordering::SeqCst) >= cap,
+        _ => false,
+    }
+}
+
 /// Cap a guest's cumulative speaking time. `spent` accumulates across speaking
 /// bursts; once it reaches `cap_secs` the audio is stopped (no billing).
 pub async fn run_guest_meter(
@@ -256,11 +267,22 @@ pub async fn run_guest_meter(
     let interval = interval_secs.max(1);
     let mut ticker = tokio::time::interval(Duration::from_secs(interval));
     ticker.tick().await;
+    // When the current (unfinished) interval began. A guest who stops before every tick and
+    // starts again would otherwise never be charged a single second, because time is only
+    // added on a full tick.
+    let mut interval_began = std::time::Instant::now();
 
     loop {
         tokio::select! {
-            _ = &mut cancel => break,
+            _ = &mut cancel => {
+                // Rounded UP: truncating makes every sub-second burst free, and a client
+                // that bursts under a second never reaches the cap.
+                let partial = interval_began.elapsed().as_millis().div_ceil(1000) as u64;
+                spent.fetch_add(partial, Ordering::SeqCst);
+                break;
+            }
             _ = ticker.tick() => {
+                interval_began = std::time::Instant::now();
                 let total = spent.fetch_add(interval, Ordering::SeqCst) + interval;
                 if total >= cap_secs {
                     let _ = out_tx.send(ServerMessage::BalanceExhausted.to_json());
@@ -275,6 +297,42 @@ pub async fn run_guest_meter(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_guest_who_stops_before_the_tick_is_still_charged_the_time_spoken() {
+        let spent = Arc::new(AtomicU64::new(0));
+        let (out_tx, _out_rx, _o) = PeerTx::channel(crate::rooms::OUT_CHANNEL_CAP);
+        let (exhaust_tx, _exhaust_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        // A long tick, so the guest stops well before the first one.
+        let task = tokio::spawn(run_guest_meter(
+            spent.clone(),
+            600,
+            60,
+            out_tx,
+            exhaust_tx,
+            cancel_rx,
+        ));
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+        let _ = cancel_tx.send(());
+        task.await.unwrap();
+        assert!(
+            spent.load(Ordering::SeqCst) >= 2,
+            "short bursts must count toward the cap, got {}",
+            spent.load(Ordering::SeqCst)
+        );
+    }
+
+    #[test]
+    fn a_guest_cap_is_reached_only_when_one_applies_and_is_used_up() {
+        let spent = Arc::new(AtomicU64::new(599));
+        assert!(!guest_cap_reached(Some(600), Some(&spent)));
+        spent.store(600, Ordering::SeqCst);
+        assert!(guest_cap_reached(Some(600), Some(&spent)));
+        // No cap (signed in / sponsored / unconfigured) is never "reached".
+        assert!(!guest_cap_reached(None, Some(&spent)));
+        assert!(!guest_cap_reached(Some(600), None));
+    }
 
     #[test]
     fn billable_streams_flat_vs_per_language() {
