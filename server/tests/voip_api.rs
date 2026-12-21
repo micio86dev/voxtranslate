@@ -1818,6 +1818,41 @@ async fn the_call_detail_carries_what_was_quoted_held_and_presented() {
 }
 
 #[tokio::test]
+async fn analytics_report_how_calls_ended_how_consent_went_and_what_is_awaiting_cost() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    let call = make_call(&srv, org, owner).await;
+    sqlx::query(
+        "UPDATE voip_calls SET status = 'completed', duration_seconds = 60,
+             hangup_cause = 'normal_clearing', consent_status = 'granted',
+             consent_method = 'dtmf' WHERE id = $1",
+    )
+    .bind(call)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+
+    let a: Value = client()
+        .get(format!(
+            "{}/api/business/organizations/{org}/voip/analytics",
+            base(&srv)
+        ))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(a["by_outcome"][0]["label"], "normal_clearing");
+    assert_eq!(a["by_consent"][0]["label"], "granted / dtmf");
+    assert_eq!(a["calls_awaiting_carrier_match"], 1);
+    // The carrier's cost itself never leaves the server.
+    assert!(a.get("provider_cost").is_none() && a.get("margin").is_none());
+}
+
+#[tokio::test]
 async fn a_different_attempt_key_is_a_different_call() {
     let srv = srv!();
     let (owner, jwt) = user(&srv).await;

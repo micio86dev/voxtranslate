@@ -971,7 +971,23 @@ pub async fn reconcile_costs(
                 Ok(None) => {}
                 // The provider cannot tell us at all. Leave the row unreconciled rather
                 // than writing a zero that would read as "this call was free".
-                Err(_) => return Ok(done),
+                Err(e) => {
+                    // Say so on the calls themselves, once they are old enough that "not
+                    // rated yet" no longer explains the gap, so a finance reader sees an
+                    // open item with a reason instead of a blank. Never a cost.
+                    sqlx::query(
+                        "UPDATE voip_calls
+                            SET provider_cost_status = 'unavailable',
+                                provider_cost_reason = 'provider_cost_not_exposed'
+                          WHERE status = 'completed' AND actual_provider_cost_usd IS NULL
+                            AND ended_at < now() - interval '1 hour'
+                            AND provider_cost_status IS DISTINCT FROM 'unavailable'",
+                    )
+                    .execute(pool)
+                    .await?;
+                    tracing::debug!(error = %e, "provider cannot report per-call cost");
+                    return Ok(done);
+                }
             }
         }
         if !any {
@@ -982,7 +998,8 @@ pub async fn reconcile_costs(
         let realised = pricing::realised_margin(charge, cost);
         sqlx::query(
             "UPDATE voip_calls
-             SET actual_provider_cost_usd = $2, gross_margin = $3, updated_at = now()
+             SET actual_provider_cost_usd = $2, gross_margin = $3, updated_at = now(),
+                 provider_cost_status = 'reconciled', provider_cost_reason = NULL
              WHERE id = $1",
         )
         .bind(call_id)
