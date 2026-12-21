@@ -27,6 +27,7 @@ const SECRET: &str = "voip-numbers-secret";
 struct Server {
     addr: SocketAddr,
     pool: Pool,
+    mock: Arc<MockTelephonyProvider>,
 }
 
 /// `voip = false` reproduces a deployment with telephony switched off.
@@ -43,15 +44,16 @@ async fn setup_with(voip: bool) -> Option<Server> {
     state.billing = Some(BillingService::new(pool.clone(), min_join));
     state.pool = Some(pool.clone());
     state.verifier = Arc::new(FakeVerifier);
+    let mock = Arc::new(MockTelephonyProvider::default());
     if voip {
-        state.telephony = Some(Arc::new(MockTelephonyProvider::default()));
+        state.telephony = Some(mock.clone());
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok()?;
     let addr = listener.local_addr().ok()?;
     tokio::spawn(async move {
         let _ = axum::serve(listener, app(state)).await;
     });
-    Some(Server { addr, pool })
+    Some(Server { addr, pool, mock })
 }
 
 async fn setup() -> Option<Server> {
@@ -735,7 +737,9 @@ async fn the_same_purchase_key_buys_the_same_number_once() {
     let (owner, jwt) = user(&srv, "Owner").await;
     let org_id = org(&srv, owner, 1_000_000).await;
     let key = Uuid::new_v4().to_string();
-    let wanted = fresh_e164();
+    // An OFFERED number: the purchase route refuses anything the carrier did not list, and
+    // a test that buys a made-up number gets a 409 and then asserts nothing at all.
+    let wanted = plain_offer(&srv, &http, org_id, &jwt).await;
     let body = json!({ "e164": wanted, "country": "IT", "purchase_key": key });
 
     // However many times a flaky network makes the client retry.
@@ -754,17 +758,105 @@ async fn the_same_purchase_key_buys_the_same_number_once() {
         .await
         .unwrap();
 
-    if first.status().is_success() {
-        assert!(second.status().is_success(), "a retry must not fail");
-        let owned: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM voip_numbers WHERE org_id = $1 AND e164 = $2")
-                .bind(org_id)
-                .bind(&wanted)
-                .fetch_one(&srv.pool)
-                .await
-                .unwrap();
-        assert_eq!(owned, 1, "one number, however many retries");
-    }
+    assert_eq!(first.status(), 201);
+    assert!(second.status().is_success(), "a retry must not fail");
+    let owned: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM voip_numbers WHERE org_id = $1 AND e164 = $2")
+            .bind(org_id)
+            .bind(&wanted)
+            .fetch_one(&srv.pool)
+            .await
+            .unwrap();
+    assert_eq!(owned, 1, "one number, however many retries");
+}
+
+// ---------------------------------------------------------------------------
+// Paying for a number
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn an_organisation_that_cannot_pay_never_reaches_the_carrier() {
+    let srv = skip_without_db!(setup().await);
+    let http = Client::new();
+    let (owner, jwt) = user(&srv, "Owner").await;
+    let org_id = org(&srv, owner, 0).await;
+    let wanted = plain_offer(&srv, &http, org_id, &jwt).await;
+
+    let res = http
+        .post(numbers_url(&srv, org_id, ""))
+        .bearer_auth(&jwt)
+        .json(
+            &json!({ "e164": wanted, "country": "IT", "purchase_key": Uuid::new_v4().to_string() }),
+        )
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(res.status(), 402);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["error"], "insufficient_credits");
+    // The point of the pre-check: not a refund after the fact, no purchase at all.
+    assert_eq!(
+        srv.mock.purchases(),
+        0,
+        "the carrier must not sell a number nobody can pay for"
+    );
+    let owned: i64 = sqlx::query_scalar("SELECT count(*) FROM voip_numbers WHERE org_id = $1")
+        .bind(org_id)
+        .fetch_one(&srv.pool)
+        .await
+        .unwrap();
+    assert_eq!(owned, 0);
+}
+
+#[tokio::test]
+async fn a_paid_purchase_records_the_number_and_charges_the_setup_fee_once() {
+    let srv = skip_without_db!(setup().await);
+    let http = Client::new();
+    let (owner, jwt) = user(&srv, "Owner").await;
+    let org_id = org(&srv, owner, 1_000_000).await;
+    let wanted = plain_offer(&srv, &http, org_id, &jwt).await;
+    let body =
+        json!({ "e164": wanted, "country": "IT", "purchase_key": Uuid::new_v4().to_string() });
+
+    let res = http
+        .post(numbers_url(&srv, org_id, ""))
+        .bearer_auth(&jwt)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        res.status(),
+        201,
+        "an unregulated purchase with credits must succeed"
+    );
+    assert_eq!(srv.mock.purchases(), 1);
+    let after: i32 = sqlx::query_scalar("SELECT credits_balance FROM organizations WHERE id = $1")
+        .bind(org_id)
+        .fetch_one(&srv.pool)
+        .await
+        .unwrap();
+    assert!(after < 1_000_000, "the setup fee must be charged");
+
+    // A retry with the same key neither buys nor charges again.
+    let again = http
+        .post(numbers_url(&srv, org_id, ""))
+        .bearer_auth(&jwt)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert!(again.status().is_success());
+    assert_eq!(srv.mock.purchases(), 1);
+    let after_retry: i32 =
+        sqlx::query_scalar("SELECT credits_balance FROM organizations WHERE id = $1")
+            .bind(org_id)
+            .fetch_one(&srv.pool)
+            .await
+            .unwrap();
+    assert_eq!(after_retry, after, "a retry must never charge twice");
 }
 
 // ---------------------------------------------------------------------------
