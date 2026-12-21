@@ -61,3 +61,24 @@ export function validateInviteEmails(input: string): InviteParse {
   }
   return { emails, invalid };
 }
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** A deep link from the business dashboard into a phone call its operator already placed:
+ *  `?phone_org=<uuid>&phone_call=<uuid>`. Both must be well-formed UUIDs; anything else is
+ *  ignored (the link then behaves as a plain room link or as no link at all). The room is
+ *  NOT read from the URL — the server hands it back on the call detail, and only to a
+ *  member of the org, so a crafted link cannot name an arbitrary room. */
+export function parsePhoneAttach(search: string): { orgId: string; callId: string } | null {
+  const q = new URLSearchParams(search);
+  const orgId = (q.get('phone_org') ?? '').trim();
+  const callId = (q.get('phone_call') ?? '').trim();
+  if (!UUID_RE.test(orgId) || !UUID_RE.test(callId)) return null;
+  return { orgId: orgId.toLowerCase(), callId: callId.toLowerCase() };
+}
+
+/** The dashboard's link for "join my call": carries the ids, not the room. */
+export function buildPhoneAttachLink(origin: string, orgId: string, callId: string): string {
+  const base = origin.replace(/\/+$/, '');
+  return `${base}/?phone_org=${encodeURIComponent(orgId)}&phone_call=${encodeURIComponent(callId)}`;
+}

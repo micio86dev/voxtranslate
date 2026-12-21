@@ -59,6 +59,8 @@ pub enum MockCommand {
     Gather(LegId, GatherConfig),
     /// A prompt that was cut short because the recipient answered.
     StopPlayback(LegId),
+    /// Keypad digits the operator sent to the far party.
+    SendDtmf(LegId, String),
     StartRecording(LegId, RecordingConfig),
     StopRecording(LegId),
     DeleteRecording(String),
@@ -535,6 +537,13 @@ impl TelephonyProvider for MockTelephonyProvider {
         self.lock()
             .commands
             .push(MockCommand::Gather(leg.clone(), cfg));
+        Ok(())
+    }
+
+    async fn send_dtmf(&self, leg: &LegId, digits: &str) -> Result<(), ProviderError> {
+        self.lock()
+            .commands
+            .push(MockCommand::SendDtmf(leg.clone(), digits.to_string()));
         Ok(())
     }
 

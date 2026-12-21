@@ -1852,6 +1852,122 @@ async fn analytics_report_how_calls_ended_how_consent_went_and_what_is_awaiting_
     assert!(a.get("provider_cost").is_none() && a.get("margin").is_none());
 }
 
+async fn post_dtmf(
+    srv: &Server,
+    jwt: &str,
+    org: Uuid,
+    call: Uuid,
+    digits: &str,
+) -> reqwest::Response {
+    client()
+        .post(format!(
+            "{}/api/business/organizations/{org}/voip/calls/{call}/dtmf",
+            base(srv)
+        ))
+        .bearer_auth(jwt)
+        .json(&json!({ "digits": digits }))
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn the_operator_keypad_sends_digits_only_on_a_connected_call() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    let call = make_call(&srv, org, owner).await;
+    sqlx::query("UPDATE voip_calls SET status = 'bridged', provider_leg_ids = ARRAY['leg-dtmf'] WHERE id = $1")
+        .bind(call)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+
+    let ok = post_dtmf(&srv, &jwt, org, call, "1w2#").await;
+    assert_eq!(ok.status(), StatusCode::OK);
+    assert!(srv
+        .provider
+        .clone()
+        .unwrap()
+        .commands()
+        .iter()
+        .any(|c| matches!(
+            c,
+            MockCommand::SendDtmf(l, d) if l.as_str() == "leg-dtmf" && d == "1w2#"
+        )));
+
+    // A keypad has no letters beyond A-D, and a pause is `w`: nothing else reaches the carrier.
+    for bad in ["", "12x", "1 2", &"1".repeat(33)] {
+        assert_eq!(
+            post_dtmf(&srv, &jwt, org, call, bad).await.status(),
+            StatusCode::BAD_REQUEST,
+            "{bad:?}"
+        );
+    }
+
+    // Not connected: nobody to press keys at.
+    sqlx::query("UPDATE voip_calls SET status = 'ringing' WHERE id = $1")
+        .bind(call)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        post_dtmf(&srv, &jwt, org, call, "1").await.status(),
+        StatusCode::CONFLICT
+    );
+}
+
+#[tokio::test]
+async fn another_orgs_member_cannot_press_keys_on_a_call() {
+    let srv = srv!();
+    let (owner, _jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    let call = make_call(&srv, org, owner).await;
+    sqlx::query(
+        "UPDATE voip_calls SET status = 'bridged', provider_leg_ids = ARRAY['leg-x'] WHERE id = $1",
+    )
+    .bind(call)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+    let (other, other_jwt) = user(&srv).await;
+    let other_org = make_org(&srv, other, "owner").await;
+    let res = post_dtmf(&srv, &other_jwt, other_org, call, "1").await;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert!(!srv
+        .provider
+        .clone()
+        .unwrap()
+        .commands()
+        .iter()
+        .any(|c| matches!(c, MockCommand::SendDtmf(..))));
+}
+
+#[tokio::test]
+async fn the_quote_shows_the_caller_id_the_recipient_will_see() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing(&srv, org, &jwt, 5).await;
+    let q: Value = client()
+        .post(format!(
+            "{}/api/business/organizations/{org}/voip/quote",
+            base(&srv)
+        ))
+        .bearer_auth(&jwt)
+        .json(&dial_body("quote-key-0001"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        q.get("caller_id_presented").is_some(),
+        "the field is always present: {q}"
+    );
+}
+
 #[tokio::test]
 async fn a_different_attempt_key_is_a_different_call() {
     let srv = srv!();

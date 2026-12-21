@@ -1134,6 +1134,13 @@ fn normalise(body: &[u8]) -> Result<ProviderEvent, WebhookError> {
     })
 }
 
+/// `send_dtmf` body. Digits are validated by the route before they get here; this only
+/// shapes them. 250 ms per tone is long enough for IVRs to register it and short enough that
+/// a 32-digit extension does not hold the line for ten seconds.
+pub(crate) fn send_dtmf_body(digits: &str) -> serde_json::Value {
+    json!({ "digits": digits, "duration_millis": 250 })
+}
+
 /// Body of a `gather_using_speak` command: the consent prompt and the key it waits for.
 fn gather_using_speak_body(
     text: &str,
@@ -1359,6 +1366,10 @@ impl TelephonyProvider for TelnyxProvider {
                 self.gather(leg, cfg).await
             }
         }
+    }
+
+    async fn send_dtmf(&self, leg: &LegId, digits: &str) -> Result<(), ProviderError> {
+        self.action(leg, "send_dtmf", send_dtmf_body(digits)).await
     }
 
     async fn stop_playback(&self, leg: &LegId) -> Result<(), ProviderError> {
@@ -2348,6 +2359,13 @@ mod tests {
             assert_eq!(ev.leg_id, LegId::new("v3:leg-abc"));
             assert_eq!(ev.client_state.as_deref(), Some("call-42"), "{raw}");
         }
+    }
+
+    #[test]
+    fn dtmf_goes_out_as_digits_with_a_short_tone() {
+        let b = send_dtmf_body("1w2#");
+        assert_eq!(b["digits"], "1w2#");
+        assert_eq!(b["duration_millis"], 250);
     }
 
     #[test]
