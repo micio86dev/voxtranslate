@@ -799,6 +799,41 @@ async fn a_released_number_is_not_listed_unless_asked_for() {
 }
 
 #[tokio::test]
+async fn the_call_detail_names_the_project_the_call_belongs_to() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    let call = make_call(&srv, org, owner).await;
+    let project: Uuid = sqlx::query_scalar(
+        "INSERT INTO projects (org_id, name, created_by) VALUES ($1, 'SiS', $2) RETURNING id",
+    )
+    .bind(org)
+    .bind(owner)
+    .fetch_one(&srv.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE voip_calls SET project_id = $1 WHERE id = $2")
+        .bind(project)
+        .bind(call)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    let body: Value = client()
+        .get(format!(
+            "{}/api/business/organizations/{org}/voip/calls/{call}",
+            base(&srv)
+        ))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["project_name"], json!("SiS"), "{body}");
+}
+
+#[tokio::test]
 async fn analytics_count_the_calls_and_spend_is_net_of_the_hold_refund() {
     let srv = srv!();
     let (owner, jwt) = user(&srv).await;

@@ -934,6 +934,8 @@ struct CallDetailRow {
     ai_analysis_requested: bool,
     consent_status: String,
     project_id: Option<Uuid>,
+    /// The project's name, so the detail page can say which project the call belongs to.
+    project_name: Option<String>,
     /// Who was called, when the address book knew (spec 0114). Null after the contact is
     /// deleted — the call outlives the convenience data that described it.
     contact_id: Option<Uuid>,
@@ -967,9 +969,10 @@ pub async fn detail(
                 (c.recording_status = 'saved' AND c.provider_recording_id IS NOT NULL)
                     AS recording_available,
                 c.transcription_status, c.ai_analysis_requested, c.consent_status,
-                c.project_id, c.contact_id, ct.name AS contact_name
+                c.project_id, p.name AS project_name, c.contact_id, ct.name AS contact_name
          FROM voip_calls c
          JOIN call_sessions s ON s.id = c.session_id
+         LEFT JOIN projects p ON p.id = c.project_id
          LEFT JOIN voip_contacts ct ON ct.id = c.contact_id
          WHERE c.id = $1 AND c.org_id = $2 AND ($3 OR c.user_id = $4)",
     )
