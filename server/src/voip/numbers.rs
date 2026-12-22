@@ -319,9 +319,16 @@ pub async fn buy(
                 // The number is already bought at this point. Releasing it immediately is
                 // the honest repair: we do not keep something the customer cannot pay for,
                 // and we do not bill them for it either.
-                let _ = provider(&state)?
+                if let Err(e) = provider(&state)?
                     .release_number(&bought.provider_number_id, dest.as_str())
-                    .await;
+                    .await
+                {
+                    tracing::error!(
+                        error = %e,
+                        provider_number_id = %bought.provider_number_id.0,
+                        "ORPHANED NUMBER: bought at the carrier, not paid for, and the release failed"
+                    );
+                }
                 return Err(refuse(StatusCode::PAYMENT_REQUIRED, "insufficient_credits"));
             }
         }
@@ -1012,6 +1019,24 @@ pub async fn put_routing(
             number_id,
         )
         .await?;
+    }
+    // Only our own people and teams can be rung: the notification names who is calling.
+    let ours: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS (
+                    SELECT 1 FROM unnest($2::uuid[]) AS u(id)
+                     WHERE NOT EXISTS (SELECT 1 FROM organization_members m
+                                        WHERE m.org_id = $1 AND m.user_id = u.id))
+            AND ($3::uuid IS NULL
+                 OR EXISTS (SELECT 1 FROM teams t WHERE t.id = $3 AND t.org_id = $1))",
+    )
+    .bind(org_id)
+    .bind(&body.ring_user_ids)
+    .bind(body.ring_team_id)
+    .fetch_one(pool)
+    .await
+    .map_err(db_err)?;
+    if !ours {
+        return Err(refuse(StatusCode::BAD_REQUEST, "ring_target_not_in_org"));
     }
     let consent = body.consent_policy.as_deref().unwrap_or("press_key");
     if !matches!(consent, "notice_only" | "press_key") {

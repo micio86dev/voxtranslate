@@ -64,3 +64,7 @@ All units run inline: they share `voip/webhook.rs`, `voip/routes.rs` and the das
   a phone room outlived its call with nobody paying; an old server could undo 079; a lost summary could be charged twice; slow
   carrier lookups could hold up the sweep. A learned rate must now explain its own bill and stay within 3x of the deck.
 - Known gap: with `VOIP_VIDEO_ENABLED` on, `/ws` does not check the signed video ticket. Fix before enabling video. The flag is off.
+- Second independent check (inbound): claim that stuck after an error, a caller stranded by a sweep error, false consent from a key
+  pressed during voicemail, and a failed read that would silence an answered outbound call. All fixed with tests.
+- Open for the user: languages with no Telnyx voice hear the consent notice in English. Before, the right words were read by an
+  American voice. Recorded as a fallback on the call either way.

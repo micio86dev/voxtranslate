@@ -7386,6 +7386,19 @@ async fn a_call_the_organisation_cannot_pay_for_is_not_connected() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::PAYMENT_REQUIRED);
     assert!(!answered(&srv, &leg));
+    // The claim went back with it: once there is credit, the same call can still be taken.
+    sqlx::query("UPDATE organizations SET credits_balance = 5000 WHERE id = $1")
+        .bind(org)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    let r = client()
+        .post(format!("{}/{call}/answer", dial_url(&srv, org)))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
 }
 
 #[tokio::test]
@@ -7792,6 +7805,48 @@ async fn allow_recording(srv: &Server, org: Uuid) {
 }
 
 #[tokio::test]
+async fn a_missed_call_nobody_finished_is_found_again_and_hung_up() {
+    let _serial = SWEEP_LOCK.lock().await;
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing(&srv, org, &jwt, 5).await;
+    let ours = inbound_number(&srv, org).await;
+    let leg = format!("leg-{}", Uuid::new_v4());
+    ring_us(&srv, &leg, &format!("+3932{:07}", rand_suffix()), &ours).await;
+    // As a pass that died between giving up on the call and doing something about it left it.
+    sqlx::query(
+        "UPDATE voip_calls SET missed = TRUE, ring_deadline_at = NULL,
+                updated_at = now() - interval '4 minutes' WHERE org_id = $1",
+    )
+    .bind(org)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+    voxtranslate_server::voip::inbound::sweep_unanswered(
+        &srv.state,
+        &srv.pool,
+        srv.provider.as_ref().unwrap().as_ref(),
+        10_000,
+    )
+    .await
+    .unwrap();
+    let status: String = sqlx::query_scalar("SELECT status FROM voip_calls WHERE org_id = $1")
+        .bind(org)
+        .fetch_one(&srv.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "completed");
+    assert!(srv
+        .provider
+        .as_ref()
+        .unwrap()
+        .commands()
+        .iter()
+        .any(|c| matches!(c, MockCommand::Hangup(l) if l.as_str() == leg)));
+}
+
+#[tokio::test]
 async fn a_caller_who_could_not_be_told_is_never_recorded_and_costs_nothing() {
     let _serial = SWEEP_LOCK.lock().await;
     let Some(srv) = setup_recording().await else {
@@ -7871,8 +7926,9 @@ async fn an_unanswered_call_takes_a_message_and_then_closes_it() {
         .await
         .unwrap();
     sqlx::query(
-        "INSERT INTO voip_number_routing (number_id, org_id, no_answer_action)
-         VALUES ($1, $2, 'voicemail')",
+        "INSERT INTO voip_number_routing (number_id, org_id, no_answer_action, record,
+                                          transcribe, consent_policy)
+         VALUES ($1, $2, 'voicemail', TRUE, TRUE, 'press_key')",
     )
     .bind(number_id)
     .bind(org)
@@ -7918,7 +7974,33 @@ async fn an_unanswered_call_takes_a_message_and_then_closes_it() {
         missed,
         "a call that went to voicemail is still a missed call"
     );
-    assert_eq!(recording, "pending");
+    assert_eq!(recording, "recording");
+    // A key pressed while leaving a message answers no question, because none was put.
+    let (call, leg): (Uuid, String) =
+        sqlx::query_as("SELECT id, provider_leg_ids[1] FROM voip_calls WHERE org_id = $1")
+            .bind(org)
+            .fetch_one(&srv.pool)
+            .await
+            .unwrap();
+    let leg = LegId::new(leg);
+    for key in ['1', '5'] {
+        post_event(&srv, call, &leg, "dtmf", Some(key)).await;
+    }
+    assert_eq!(
+        call_field(&srv, call, "consent_status").await.as_deref(),
+        Some("not_required")
+    );
+    assert_eq!(
+        call_field(&srv, call, "recording_status").await.as_deref(),
+        Some("recording")
+    );
+    assert!(!srv
+        .provider
+        .as_ref()
+        .unwrap()
+        .commands()
+        .iter()
+        .any(|c| matches!(c, MockCommand::StartMedia(l, _) if *l == leg)));
 
     let provider = srv.provider.as_ref().expect("mock");
     assert!(
