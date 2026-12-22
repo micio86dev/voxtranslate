@@ -546,6 +546,12 @@ pub async fn run_sweep(state: crate::AppState, interval: std::time::Duration, ba
                 Err(e) => tracing::error!(error = %e, "voip consent timeout sweep failed"),
             }
 
+            match crate::voip::capture::settle_recordings(pool, provider, batch).await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(count = n, "settled phone recordings"),
+                Err(e) => tracing::error!(error = %e, "voip recording settle sweep failed"),
+            }
+
             match reap_overrunning_calls(pool, provider, batch).await {
                 Ok(0) => {}
                 Ok(n) => tracing::warn!(count = n, "ended calls past their maximum duration"),
@@ -772,7 +778,11 @@ pub async fn settle_transcripts(pool: &Pool, limit: i64) -> Result<usize, sqlx::
           WHERE c.id IN (
                 SELECT c2.id FROM voip_calls c2
                  WHERE c2.transcription_status IN ('live', 'ready')
-                   AND c2.transcription_reason IS NULL
+                   -- A rebuild from the recording is given ten minutes; past that its
+                   -- process is gone.
+                   AND (c2.transcription_reason IS NULL
+                        OR (c2.transcription_reason = 'from_recording'
+                            AND c2.updated_at < now() - interval '10 minutes'))
                    AND c2.status IN ('completed', 'failed')
                    AND c2.ended_at < now() - make_interval(secs => $1)
                    AND NOT EXISTS (SELECT 1 FROM transcript_events te

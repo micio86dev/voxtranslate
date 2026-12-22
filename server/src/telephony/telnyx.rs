@@ -255,6 +255,18 @@ impl TelnyxProvider {
 /// pipeline verbatim on every failure.
 const MAX_ERROR_DETAIL: usize = 400;
 
+/// How many pages of recordings a lookup reads before giving up (100 each).
+const RECORDING_LOOKUP_PAGES: u32 = 5;
+
+/// The id of the recording made on `leg`, from a page of `GET /v2/recordings`.
+fn recording_for_leg(rows: &[Value], leg: &str) -> Option<String> {
+    rows.iter()
+        .find(|r| r.get("call_control_id").and_then(Value::as_str) == Some(leg))
+        .and_then(|r| r.get("id").and_then(Value::as_str))
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+}
+
 /// Pick a download URL out of a `GET /v2/recordings/{id}` response's `data` object.
 ///
 /// mp3 is preferred over wav purely for size — both are equally valid per the schema.
@@ -1423,6 +1435,37 @@ impl TelephonyProvider for TelnyxProvider {
         self.action(leg, "record_stop", json!({})).await
     }
 
+    /// `GET /v2/recordings`, newest first, matched here on `call_control_id`.
+    ///
+    /// Matched on our side rather than with a filter: an unrecognised filter is a 4xx at best
+    /// and, at worst, ignored — which would hand one customer another customer's recording.
+    async fn find_recording(&self, leg: &LegId) -> Result<Option<String>, ProviderError> {
+        for page in 1..=RECORDING_LOOKUP_PAGES {
+            let q = [
+                ("page[size]".to_string(), "100".to_string()),
+                ("page[number]".to_string(), page.to_string()),
+            ];
+            let Some(body) = self.get_json("/v2/recordings", &q).await? else {
+                return Ok(None);
+            };
+            let Some(rows) = body.get("data").and_then(Value::as_array) else {
+                return Err(ProviderError::Malformed {
+                    detail: "recording list missing \"data\"".to_string(),
+                });
+            };
+            if let Some(id) = recording_for_leg(rows, leg.as_str()) {
+                return Ok(Some(id));
+            }
+            if rows.len() < 100 {
+                return Ok(None);
+            }
+        }
+        // More recordings than we looked through: not found is not the same as not there.
+        Err(ProviderError::Unavailable {
+            detail: "recording not in the most recent pages".to_string(),
+        })
+    }
+
     /// `GET /v2/recordings/{recording_id}` → `data.download_urls.{mp3,wav}` — verified
     /// against developers.telnyx.com/api-reference/call-recordings/retrieve-a-call-recording
     /// (2026-09-16): both fields are optional strings, mp3 preferred here for size. The
@@ -2116,6 +2159,17 @@ mod tests {
     // Response shape verified against
     // developers.telnyx.com/api-reference/call-recordings/retrieve-a-call-recording
     // (2026-09-16): `data.download_urls.{mp3,wav}`, both optional strings.
+
+    #[test]
+    fn a_lost_recording_is_matched_on_its_own_leg_and_no_other() {
+        let rows = [
+            json!({ "id": "r-other", "call_control_id": "v3:someone-else" }),
+            json!({ "id": "r-1", "call_control_id": "v3:ours" }),
+        ];
+        assert_eq!(recording_for_leg(&rows, "v3:ours").as_deref(), Some("r-1"));
+        assert_eq!(recording_for_leg(&rows, "v3:nobody"), None);
+        assert_eq!(recording_for_leg(&[json!({ "id": "r" })], ""), None);
+    }
 
     #[test]
     fn recording_download_prefers_mp3_over_wav() {

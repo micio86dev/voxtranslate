@@ -2,6 +2,7 @@
 
 pub mod analysis;
 pub mod analytics;
+pub mod capture;
 pub mod codec;
 pub mod consent;
 pub mod contacts;

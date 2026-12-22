@@ -360,7 +360,7 @@ Contractual and account-side items that code cannot do for you:
 
 - [ ] Telnyx **DPA** signed for the account that carries production traffic.
 - [ ] Data residency confirmed: Telnyx region used for media and recordings (EU/Frankfurt), and where call detail records are stored.
-- [ ] `VOIP_RECORDING_ENABLED` set deliberately in production (default is off; recording stays off per call until the org opts in and the recipient consents).
+- [ ] `VOIP_RECORDING_ENABLED` set deliberately in production (default is off; recording stays off per call until the org opts in and the recipient consents). Set to `true` on 22 Dec 2026. With it on, also set `VOIP_RECORDING_COST_PER_MINUTE`, or recorded calls are priced as if recording were free.
 - [ ] Caller ID: the default line shown on the Numbers page matches the number verified at Telnyx.
 - [ ] Balance alert configured at Telnyx (a dry balance fails calls at the carrier, not in our UI).
 - [ ] After the first real call, read the usage probe log lines to learn the per-call cost shape before enabling the cost reconciler.
