@@ -1122,6 +1122,101 @@ async fn reading_settings_is_a_member_action_and_changing_them_is_an_admin_one()
 }
 
 #[tokio::test]
+async fn calls_stuck_in_an_unresolved_state_are_counted_and_healthy_ones_are_not() {
+    let srv = srv!();
+    let (owner, _) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    let before = voxtranslate_server::voip::webhook::report_stuck_states_in(&srv.pool, Some(org))
+        .await
+        .unwrap();
+
+    let stuck = make_call(&srv, org, owner).await;
+    sqlx::query(
+        "UPDATE voip_calls SET status = 'completed', transcription_status = 'live',
+                ended_at = now() - interval '4 hours', provider_cost_status = NULL
+          WHERE id = $1",
+    )
+    .bind(stuck)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+    let fine = make_call(&srv, org, owner).await;
+    sqlx::query(
+        "UPDATE voip_calls SET status = 'completed', transcription_status = 'ready',
+                ended_at = now() - interval '2 hours', provider_cost_status = 'matched'
+          WHERE id = $1",
+    )
+    .bind(fine)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+
+    let after = voxtranslate_server::voip::webhook::report_stuck_states_in(&srv.pool, Some(org))
+        .await
+        .unwrap();
+    assert_eq!(after.transcript, before.transcript + 1);
+    assert_eq!(
+        after.provider_cost_missing,
+        before.provider_cost_missing + 1
+    );
+}
+
+#[tokio::test]
+async fn summary_and_sentiment_are_two_choices_and_the_old_switch_still_means_both() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    let url = format!(
+        "{}/api/business/organizations/{org}/voip/settings",
+        base(&srv)
+    );
+    let put = |body: Value| {
+        let (url, jwt) = (url.clone(), jwt.clone());
+        async move {
+            let res = client()
+                .put(&url)
+                .bearer_auth(&jwt)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let got: Value = client()
+                .get(&url)
+                .bearer_auth(&jwt)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            got
+        }
+    };
+
+    // Summary alone: sentiment stays off, and the combined flag follows the OR.
+    let got = put(json!({"enabled": true, "transcription_enabled": true,
+                         "ai_summary_enabled": true, "ai_sentiment_enabled": false}))
+    .await;
+    assert_eq!(got["ai_summary_enabled"], json!(true), "{got}");
+    assert_eq!(got["ai_sentiment_enabled"], json!(false), "{got}");
+    assert_eq!(got["ai_analysis_enabled"], json!(true), "{got}");
+
+    // A client that only knows the old switch still gets both halves.
+    let got = put(json!({"enabled": true, "transcription_enabled": true,
+                         "ai_analysis_enabled": true}))
+    .await;
+    assert_eq!(got["ai_summary_enabled"], json!(true), "{got}");
+    assert_eq!(got["ai_sentiment_enabled"], json!(true), "{got}");
+
+    // Both off is off.
+    let got = put(json!({"enabled": true, "ai_summary_enabled": false,
+                         "ai_sentiment_enabled": false}))
+    .await;
+    assert_eq!(got["ai_analysis_enabled"], json!(false), "{got}");
+}
+
+#[tokio::test]
 async fn an_org_with_no_settings_row_reads_as_ready_to_dial() {
     let srv = srv!();
     let (owner, jwt) = user(&srv).await;
@@ -5907,6 +6002,7 @@ async fn the_first_person_to_answer_gets_the_call_and_the_rest_are_told_so() {
 
 #[tokio::test]
 async fn a_call_nobody_answers_becomes_a_missed_call_rather_than_ringing_for_ever() {
+    let _serial = SWEEP_LOCK.lock().await;
     // Only a clock can notice an absence — the same reasoning `fail_stalled_calls` is
     // built on.
     let srv = srv!();
@@ -5965,6 +6061,11 @@ fn answered(srv: &Server, leg: &str) -> bool {
         .iter()
         .any(|c| matches!(c, voxtranslate_server::telephony::mock::MockCommand::Answer(l) if l.as_str() == leg))
 }
+
+/// `sweep_unanswered` takes EVERY due inbound call in the database, not just this test's,
+/// so two sweep tests running side by side steal each other's calls (the hangup lands on the
+/// other test's mock provider). They take turns instead.
+static SWEEP_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn hung_up(srv: &Server, leg: &str) -> bool {
     srv.provider
@@ -6037,6 +6138,7 @@ async fn a_carrier_retry_of_the_same_incoming_call_does_not_create_or_ring_twice
 
 #[tokio::test]
 async fn the_sweep_does_not_close_a_call_somebody_has_just_answered() {
+    let _serial = SWEEP_LOCK.lock().await;
     let srv = srv!();
     let (owner, jwt) = user(&srv).await;
     let org = make_org(&srv, owner, "owner").await;
@@ -6069,6 +6171,7 @@ async fn the_sweep_does_not_close_a_call_somebody_has_just_answered() {
 
 #[tokio::test]
 async fn a_call_nobody_picks_up_and_that_is_not_taken_as_a_message_is_never_answered() {
+    let _serial = SWEEP_LOCK.lock().await;
     let srv = srv!();
     let (owner, jwt) = user(&srv).await;
     let org = make_org(&srv, owner, "owner").await;
@@ -6111,6 +6214,7 @@ async fn a_call_nobody_picks_up_and_that_is_not_taken_as_a_message_is_never_answ
 
 #[tokio::test]
 async fn after_hours_the_closed_action_decides_not_the_no_answer_routing() {
+    let _serial = SWEEP_LOCK.lock().await;
     // The routing says voicemail (the default); the hours say refuse. A caller ringing at
     // 3am must get what the OFFICE configured for being closed, and nothing else.
     let Some(srv) = setup_recording().await else {
@@ -6309,6 +6413,7 @@ async fn telephony_analytics_is_an_admin_view_and_stops_at_the_org_boundary() {
 
 #[tokio::test]
 async fn voicemail_obeys_the_orgs_recording_policy() {
+    let _serial = SWEEP_LOCK.lock().await;
     // `capture_intent` calls itself "intersection, never union" and gates every outbound
     // recording on it. The voicemail path walked straight past it: an org with recording
     // switched OFF still had its callers recorded, because `no_answer_action = 'voicemail'`
@@ -6412,6 +6517,7 @@ async fn allow_recording(srv: &Server, org: Uuid) {
 
 #[tokio::test]
 async fn an_unanswered_call_takes_a_message_and_then_closes_it() {
+    let _serial = SWEEP_LOCK.lock().await;
     // Spec 0116 R4 promised voicemail, and the first cut of the sweep only marked the call
     // missed. This is the sweep's two passes: take the message, then close it — and the
     // second pass must not replay the prompt, which is what `missed` guards.

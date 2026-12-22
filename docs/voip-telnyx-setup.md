@@ -365,4 +365,4 @@ Contractual and account-side items that code cannot do for you:
 - [ ] Balance alert configured at Telnyx (a dry balance fails calls at the carrier, not in our UI).
 - [ ] After the first real call, read the usage probe log lines to learn the per-call cost shape before enabling the cost reconciler.
 
-Known gaps, stated rather than hidden: forwarding on no-answer is configurable but not executed (the caller is released and the call is listed as missed); summary and sentiment are still one toggle (`ai_analysis_enabled`); stuck-state alerts are logged by the sweeps but not paged.
+Known gaps, stated rather than hidden: forwarding on no-answer is configurable but not executed (the caller is released and the call is listed as missed); stuck states are logged each sweep with stable codes (`voip_stuck_transcript`, `voip_stuck_analysis`, `voip_provider_cost_missing`) for an alert rule to match, but nothing pages by itself.
