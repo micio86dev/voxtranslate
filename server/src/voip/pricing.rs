@@ -202,7 +202,8 @@ pub fn realised_margin(charge: Usd, cost: Usd) -> Option<Decimal> {
 /// A telephone number is not a call. There is no translation component, nothing is
 /// metered, and nothing is estimated: a bill arrives from the carrier — once when the
 /// number is bought, then monthly for as long as it is kept — and we pass it on. The
-/// commercial rule for that is a **markup**: `cost × (1 + markup)`, 20% by default.
+/// commercial rule for that is a **markup**: `cost × (1 + markup)`, 25% by default,
+/// which is a 20% gross margin.
 ///
 /// # Why this is not [`MarginPolicy`]
 ///
@@ -250,10 +251,8 @@ impl NumberMarkupPolicy {
 
     /// The same statement from the other side, for anyone reading a margin report.
     ///
-    /// `margin = markup / (1 + markup)` — so the default 20% markup is a 16.67% gross
-    /// margin, which is BELOW the floor calls are held to. That is deliberate and it is
-    /// not an oversight: we are reselling a carrier's line item, not running a translation
-    /// engine against it.
+    /// `margin = markup / (1 + markup)` — so the default 25% markup is a 20% gross
+    /// margin, the same floor calls are held to. A 20% markup would be 16.67%.
     pub fn equivalent_margin(&self) -> Decimal {
         self.markup / (Decimal::ONE + self.markup)
     }
@@ -1159,7 +1158,7 @@ mod number_markup_tests {
     }
 
     #[test]
-    fn the_default_policy_is_cost_plus_twenty_percent() {
+    fn a_twenty_percent_markup_is_cost_plus_twenty_percent() {
         let p = policy("0.20");
         assert_eq!(
             p.customer_price(Decimal::from_str_exact("1.00").unwrap())
