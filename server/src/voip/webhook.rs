@@ -461,6 +461,36 @@ async fn settle(
     Ok(())
 }
 
+/// End a call WE decided is over, billing it for the time it was connected. A hangup webhook
+/// that lands afterwards finds it finished and changes nothing.
+pub async fn complete_and_settle(pool: &Pool, call_id: Uuid) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let row: Option<(Uuid, Option<Decimal>, i32)> = sqlx::query_as(
+        "UPDATE voip_calls
+            SET status = 'completed', ring_deadline_at = NULL, updated_at = now(),
+                ended_at = COALESCE(ended_at, now()),
+                duration_seconds = COALESCE(duration_seconds, GREATEST(0,
+                    EXTRACT(EPOCH FROM (COALESCE(ended_at, now()) - answered_at)))::int, 0)
+          WHERE id = $1 AND status NOT IN ('completed', 'failed')
+          RETURNING session_id, quoted_price_per_min, duration_seconds",
+    )
+    .bind(call_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some((session_id, price, seconds)) = row {
+        settle(
+            &mut tx,
+            call_id,
+            session_id,
+            CallState::Completed,
+            price,
+            seconds,
+        )
+        .await?;
+    }
+    tx.commit().await
+}
+
 /// The VoIP housekeeping loop: end overrunning calls, then close orphaned holds.
 ///
 /// Both jobs exist because a webhook is not a guarantee. A provider that never sends the

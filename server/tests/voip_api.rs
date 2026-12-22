@@ -7232,6 +7232,163 @@ async fn an_incoming_call_is_not_answered_until_a_person_picks_up() {
 }
 
 #[tokio::test]
+async fn a_call_that_comes_in_is_switched_on_answered_translated_and_paid_for() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing_with_capture(&srv, org, &jwt).await;
+    let ours = inbound_number(&srv, org).await;
+    let number: Uuid = sqlx::query_scalar(
+        "UPDATE voip_numbers SET inbound_enabled = FALSE WHERE e164 = $1 RETURNING id",
+    )
+    .bind(&ours)
+    .fetch_one(&srv.pool)
+    .await
+    .unwrap();
+    let voip = dial_url(&srv, org).trim_end_matches("/calls").to_string();
+    let put = |path: String, body: Value| {
+        let (url, jwt) = (format!("{voip}/numbers/{number}/{path}"), jwt.clone());
+        async move {
+            client()
+                .put(url)
+                .bearer_auth(&jwt)
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    assert_eq!(
+        put("inbound".into(), json!({"enabled": true})).await,
+        StatusCode::OK
+    );
+    let project: Uuid = sqlx::query_scalar(
+        "INSERT INTO projects (org_id, name, created_by) VALUES ($1, 'Desk', $2) RETURNING id",
+    )
+    .bind(org)
+    .bind(owner)
+    .fetch_one(&srv.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        put(
+            "routing".into(),
+            json!({"ring_mode": "owners", "no_answer_action": "voicemail",
+                   "stranger_language": "it", "project_id": project, "transcribe": true,
+                   "consent_policy": "press_key"})
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+
+    let leg = format!("leg-{}", Uuid::new_v4());
+    ring_us(&srv, &leg, &format!("+3932{:07}", rand_suffix()), &ours).await;
+    let ringing: Value = client()
+        .get(format!("{voip}/incoming"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let call = Uuid::parse_str(ringing["calls"][0]["id"].as_str().unwrap()).unwrap();
+    assert!(
+        ringing["calls"][0]["from"].as_str().unwrap().contains('•'),
+        "{ringing}"
+    );
+
+    let balance = || async {
+        sqlx::query_scalar::<_, i32>("SELECT credits_balance FROM organizations WHERE id = $1")
+            .bind(org)
+            .fetch_one(&srv.pool)
+            .await
+            .unwrap()
+    };
+    let before = balance().await;
+    let answer = client()
+        .post(format!("{voip}/calls/{call}/answer"))
+        .bearer_auth(&jwt)
+        .json(&json!({"language": "es"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), StatusCode::OK);
+    let held = before - balance().await;
+    assert!(held > 0, "nothing was held for a call that costs money");
+
+    // One announcement, from the carrier's own event, and nothing kept until they agree.
+    let leg = LegId::new(leg);
+    post_event(&srv, call, &leg, "answered", None).await;
+    let asked = srv
+        .provider
+        .as_ref()
+        .unwrap()
+        .commands()
+        .iter()
+        .filter(|c| matches!(c, MockCommand::Gather(l, _) if *l == leg))
+        .count();
+    assert_eq!(asked, 1);
+    assert_eq!(
+        call_field(&srv, call, "consent_status").await.as_deref(),
+        Some("pending")
+    );
+    post_event(&srv, call, &leg, "dtmf", Some('1')).await;
+    let (source, target, filed, stamped): (String, String, Option<Uuid>, bool) = sqlx::query_as(
+        "SELECT source_language, target_language, project_id,
+                transcription_started_at IS NOT NULL FROM voip_calls WHERE id = $1",
+    )
+    .bind(call)
+    .fetch_one(&srv.pool)
+    .await
+    .unwrap();
+    assert_eq!((source.as_str(), target.as_str()), ("es", "it"));
+    assert_eq!(filed, Some(project));
+    assert!(stamped);
+
+    // A minute later it is over: billed for the minute, and the rest handed back.
+    sqlx::query("UPDATE voip_calls SET answered_at = now() - interval '60 seconds' WHERE id = $1")
+        .bind(call)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    post_event(&srv, call, &leg, "hangup", None).await;
+    let paid = before - balance().await;
+    assert!(paid > 0 && paid < held, "held {held}, paid {paid}");
+}
+
+#[tokio::test]
+async fn a_call_the_organisation_cannot_pay_for_is_not_connected() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing(&srv, org, &jwt, 5).await;
+    let ours = inbound_number(&srv, org).await;
+    let leg = format!("leg-{}", Uuid::new_v4());
+    ring_us(&srv, &leg, &format!("+3932{:07}", rand_suffix()), &ours).await;
+    sqlx::query("UPDATE organizations SET credits_balance = 0 WHERE id = $1")
+        .bind(org)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    let call: Uuid =
+        sqlx::query_scalar("SELECT id FROM voip_calls WHERE $1 = ANY(provider_leg_ids)")
+            .bind(&leg)
+            .fetch_one(&srv.pool)
+            .await
+            .unwrap();
+    let r = client()
+        .post(format!("{}/{call}/answer", dial_url(&srv, org)))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::PAYMENT_REQUIRED);
+    assert!(!answered(&srv, &leg));
+}
+
+#[tokio::test]
 async fn a_carrier_retry_of_the_same_incoming_call_does_not_create_or_ring_twice() {
     let srv = srv!();
     let (owner, jwt) = user(&srv).await;
@@ -7632,6 +7789,64 @@ async fn allow_recording(srv: &Server, org: Uuid) {
         .execute(&srv.pool)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn a_caller_who_could_not_be_told_is_never_recorded_and_costs_nothing() {
+    let _serial = SWEEP_LOCK.lock().await;
+    let Some(srv) = setup_recording().await else {
+        eprintln!("skipping — no DATABASE_URL");
+        return;
+    };
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing(&srv, org, &jwt, 5).await;
+    allow_recording(&srv, org).await;
+    let ours = inbound_number(&srv, org).await;
+    let balance = || async {
+        sqlx::query_scalar::<_, i32>("SELECT credits_balance FROM organizations WHERE id = $1")
+            .bind(org)
+            .fetch_one(&srv.pool)
+            .await
+            .unwrap()
+    };
+    let before = balance().await;
+    let leg = format!("leg-{}", Uuid::new_v4());
+    ring_us(&srv, &leg, &format!("+3932{:07}", rand_suffix()), &ours).await;
+    sqlx::query(
+        "UPDATE voip_calls SET ring_deadline_at = now() - interval '1 minute' WHERE org_id = $1",
+    )
+    .bind(org)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+    let provider = srv.provider.as_ref().expect("mock");
+    provider.fail_plays(voxtranslate_server::telephony::ProviderError::Unavailable {
+        detail: "no voice".into(),
+    });
+    voxtranslate_server::voip::inbound::sweep_unanswered(
+        &srv.state,
+        &srv.pool,
+        provider.as_ref(),
+        10_000,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !provider.is_recording(&LegId::new(leg)),
+        "recorded without a word"
+    );
+    let (status, recording): (String, String) =
+        sqlx::query_as("SELECT status, recording_status FROM voip_calls WHERE org_id = $1")
+            .bind(org)
+            .fetch_one(&srv.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (status.as_str(), recording.as_str()),
+        ("completed", "failed")
+    );
+    assert_eq!(balance().await, before, "the hold was not handed back");
 }
 
 #[tokio::test]
