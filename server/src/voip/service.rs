@@ -719,6 +719,19 @@ pub fn capture_reasons(cfg: &VoipConfig, org: &OrgSettings, opts: &DialOptions) 
     }
 }
 
+/// The commercial floor every quote is built on.
+///
+/// The larger of the two floors: the same multiplier is applied to every line, so a price
+/// that honours this one earns at least this much on the carrier leg BY ITSELF, for every
+/// destination. A prefix that is expensive to reach can never be carried by the margin on the
+/// translation. (A prefix whose price is unknown or too old is refused before this.)
+pub fn margin_policy(cfg: &VoipConfig) -> Result<MarginPolicy, pricing::PricingError> {
+    MarginPolicy::new(
+        pricing::usd_from_config(cfg.min_gross_margin.max(cfg.min_destination_margin)),
+        pricing::usd_from_config(cfg.cost_safety_buffer),
+    )
+}
+
 /// Price a call without placing it.
 #[allow(clippy::too_many_arguments)]
 pub fn build_quote(
@@ -732,11 +745,8 @@ pub fn build_quote(
         .rate
         .as_ref()
         .ok_or(VoipError::Refused(FailureReason::RateUnavailable))?;
-    let margin = MarginPolicy::new(
-        pricing::usd_from_config(cfg.min_gross_margin),
-        pricing::usd_from_config(cfg.cost_safety_buffer),
-    )
-    .map_err(|_| VoipError::Misconfigured("VOIP_MIN_GROSS_MARGIN / VOIP_COST_SAFETY_BUFFER"))?;
+    let margin = margin_policy(cfg)
+        .map_err(|_| VoipError::Misconfigured("VOIP_MIN_GROSS_MARGIN / VOIP_COST_SAFETY_BUFFER"))?;
 
     let cost = provider_cost(cfg, rate, engine, intent.recording);
     pricing::quote(&margin, cost, estimated_minutes)
@@ -811,11 +821,7 @@ pub async fn reprice_after_fallback(
         .await
         .ok()
         .flatten()?;
-    let margin = MarginPolicy::new(
-        pricing::usd_from_config(cfg.min_gross_margin),
-        pricing::usd_from_config(cfg.cost_safety_buffer),
-    )
-    .ok()?;
+    let margin = margin_policy(cfg).ok()?;
     let recording = recording_status != "none";
     let cost = provider_cost(cfg, &rate, fallback_engine, recording);
     let new_price = margin.price_per_minute(cost.total()).ok()?;
@@ -995,7 +1001,7 @@ pub async fn dial(
     .bind(intent.ai_analysis)
     .bind(contact_id)
     .bind(opts.attempt_key.as_deref())
-    .bind(quote_snapshot(opts, quote, &world.rate_detail))
+    .bind(quote_snapshot(opts, quote, world))
     .bind(reasons.recording)
     .bind(reasons.transcription)
     .bind(reasons.ai_analysis)
@@ -1112,8 +1118,14 @@ pub async fn dial(
 }
 
 /// What the customer was shown when they pressed Call, kept on the call.
-fn quote_snapshot(opts: &DialOptions, quote: &Quote, rate: &RateDetail) -> serde_json::Value {
+fn quote_snapshot(opts: &DialOptions, quote: &Quote, world: &DialWorld) -> serde_json::Value {
+    let rate = &world.rate_detail;
     serde_json::json!({
+        // The lines the caller was shown, so the finished call can show the same ones.
+        "breakdown": world
+            .rate
+            .as_ref()
+            .map(|r| pricing::breakdown(quote, r.raw_cost_per_minute).lines()),
         "engine_id": opts.engine_id,
         "price_per_minute": quote.price_per_minute.to_string(),
         "estimated_minutes": quote.estimated_minutes,
@@ -1790,6 +1802,23 @@ mod tests {
             Some("org_disabled"),
             "the reason must agree with the intent"
         );
+    }
+
+    #[test]
+    fn every_destination_earns_its_floor_on_the_carrier_leg_alone() {
+        let mut c = cfg();
+        c.min_gross_margin = 0.10;
+        c.min_destination_margin = 0.20;
+        for raw in ["0.0040", "0.0211", "0.3500", "0.9900"] {
+            let cost = provider_cost(&c, &rate(raw), &engine(0.0036), false);
+            let q = pricing::quote(&margin_policy(&c).unwrap(), cost.clone(), 10).unwrap();
+            let sold = pricing::breakdown(&q, cost.telephony).destination;
+            let margin = pricing::realised_margin(sold, cost.telephony).unwrap();
+            assert!(
+                margin >= Decimal::new(20, 2),
+                "prefix at {raw}: carrier leg earns only {margin}"
+            );
+        }
     }
 
     #[test]
