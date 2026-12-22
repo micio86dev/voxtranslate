@@ -112,10 +112,15 @@ pub async fn summary(
     // Spend by ledger type (consumption only → negative amounts, reported as a
     // positive number).
     let by_type: Vec<TypeSpend> = sqlx::query_as(
-        "SELECT type, COALESCE(SUM(-amount), 0)::bigint AS spent
+        // A call's hold is a charge and its release is the part handed back, so the release
+        // is netted into `voip_hold` rather than ignored (it is positive, and a plain
+        // `amount < 0` filter dropped it — overstating what phone calls cost).
+        "SELECT CASE WHEN type = 'voip_hold_release' THEN 'voip_hold' ELSE type END AS type,
+                COALESCE(SUM(-amount), 0)::bigint AS spent
          FROM organization_credits_transactions
-         WHERE org_id = $1 AND amount < 0 AND created_at >= now() - make_interval(days => $2::int)
-         GROUP BY type
+         WHERE org_id = $1 AND (amount < 0 OR type = 'voip_hold_release')
+           AND created_at >= now() - make_interval(days => $2::int)
+         GROUP BY 1
          ORDER BY spent DESC",
     )
     .bind(org_id)
@@ -124,6 +129,20 @@ pub async fn summary(
     .await
     .map_err(db_err)?;
     let credits_spent: i64 = by_type.iter().map(|t| t.spent).sum();
+
+    // Telephone calls live in `voip_calls`, not in the meeting rollup above (`kind = 'call'`),
+    // so a workspace that only phones read "0 calls". Reported as its own labelled figure
+    // rather than folded into the meetings numbers, which mean something different.
+    let (phone_calls, phone_seconds): (i64, i64) = sqlx::query_as(
+        "SELECT count(*)::bigint, COALESCE(sum(duration_seconds), 0)::bigint
+           FROM voip_calls
+          WHERE org_id = $1 AND started_at >= now() - make_interval(days => $2::int)",
+    )
+    .bind(org_id)
+    .bind(days)
+    .fetch_one(pool)
+    .await
+    .map_err(db_err)?;
 
     // Calls + minutes per day (ascending) for the trend chart.
     let by_day: Vec<DayPoint> = sqlx::query_as(
@@ -201,6 +220,7 @@ pub async fn summary(
             "credits_spent": credits_spent,
         },
         "credits_by_type": by_type,
+        "phone": { "calls": phone_calls, "minutes": phone_seconds / 60, "seconds": phone_seconds },
         "calls_by_day": by_day,
         "top_projects": top_projects,
         "webinars": webinars,

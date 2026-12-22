@@ -2347,6 +2347,88 @@ async fn the_ledger_pages_without_gaps_links_calls_and_exports_a_safe_csv() {
 }
 
 #[tokio::test]
+async fn analytics_agree_with_each_other_and_with_the_ledger() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    for secs in [90, 30] {
+        let call = make_call(&srv, org, owner).await;
+        sqlx::query(
+            "UPDATE voip_calls SET status = 'completed', duration_seconds = $2 WHERE id = $1",
+        )
+        .bind(call)
+        .bind(secs)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    }
+    for (kind, amount) in [
+        ("voip_hold", -10),
+        ("voip_hold_release", 4),
+        ("voip_number_purchase", -20),
+    ] {
+        sqlx::query(
+            "INSERT INTO organization_credits_transactions (org_id, amount, type, description)
+             VALUES ($1, $2, $3, 't')",
+        )
+        .bind(org)
+        .bind(amount)
+        .bind(kind)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    }
+
+    let phone: Value = client()
+        .get(format!(
+            "{}/api/business/organizations/{org}/voip/analytics?days=365",
+            base(&srv)
+        ))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let day_seconds: i64 = phone["calls_by_day"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["seconds"].as_i64().unwrap())
+        .sum();
+    assert_eq!(day_seconds, 120, "the chart carries real seconds, not zero");
+    assert_eq!(day_seconds, phone["totals"]["seconds"].as_i64().unwrap());
+    assert_eq!(phone["calls_credits_spent"], 6, "10 held, 4 handed back");
+    assert_eq!(phone["numbers_credits_spent"], 20);
+    assert_eq!(phone["telephony_credits_spent"], 26, "the two parts add up");
+
+    // The general dashboard no longer reads "0 calls" for a workspace that phones, and
+    // its by-type spend nets the release into the hold.
+    let general: Value = client()
+        .get(format!(
+            "{}/api/business/organizations/{org}/analytics?days=365",
+            base(&srv)
+        ))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(general["phone"]["calls"], 2);
+    assert_eq!(general["phone"]["seconds"], 120);
+    let hold = general["credits_by_type"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["type"] == "voip_hold")
+        .expect("hold row");
+    assert_eq!(hold["spent"], 6);
+}
+
+#[tokio::test]
 async fn a_different_attempt_key_is_a_different_call() {
     let srv = srv!();
     let (owner, jwt) = user(&srv).await;
