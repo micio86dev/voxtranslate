@@ -73,6 +73,9 @@ VOIP_DEFAULT_REGION="Frankfurt, Germany"
 
 # Commercials
 VOIP_MIN_GROSS_MARGIN_PERCENT=20
+VOIP_MIN_DESTINATION_MARGIN_PERCENT=20      # the carrier leg alone, per destination
+VOIP_MEDIA_STREAMING_COST_PER_MINUTE=0.0055 # Telnyx Voice API 0.002 + streaming 0.0035
+VOIP_RECORDING_COST_PER_MINUTE=0.002        # added only to recorded calls
 VOIP_COST_SAFETY_BUFFER_PERCENT=10
 VOIP_MAX_DESTINATION_RATE=1.00
 VOIP_DAILY_PROVIDER_SPEND_LIMIT=50
@@ -315,13 +318,9 @@ Authorization: Bearer <admin or owner token>
   stored carrier rate and its age, the customer price per minute for the chosen tier, the
   caller id it would present, and the credit hold it would take. Viewing it is audited
   (`voip.diagnostics.viewed`, destination masked).
-- A tier that cannot carry phone audio (client-direct engines such as Enhanced) is refused,
-  never substituted.
-- Enhanced is meetings-only: it is not offered in the dialer or in phone settings, and saving it as the
-  default is refused (`engine_not_available…`). Migration 075 moved any organisation whose stored phone
-  default was Enhanced to **Standard** (never to a pricier tier), kept the old value in
-  `default_engine_migrated_from`, and settings + dialer show a notice until an admin dismisses it
-  (`DELETE …/voip/settings/engine-notice`). Past calls keep their own tier and stay readable.
+- Phone calls use Standard or Premium. A tier whose audio runs in the participant's browser cannot carry a
+  phone leg: it is not offered, and naming or saving it is refused (`engine_not_available_on_phone`). Past
+  calls keep the tier they were placed on and stay readable.
 - Pricing detail in the response: `rate.raw_cost_per_minute` (the carrier's deck rate before any
   stale margin), `rate.fetched_at` / `fresh_until` / `expires_at`, `rate.stale_margin_percent`,
   `quote.markup_amount` / `markup_percent`, and `quote.breakdown` (translation, destination,
@@ -354,13 +353,28 @@ matched to a call: `provider`, `provider_region`, `provider_leg_ids`, `answered_
 member. Our own cost and margin are NOT in the payload (spec 0112 R6): the page says only whether
 the carrier's rating is final, or why it is not yet (`provider_cost_not_exposed`).
 
+## Taking calls on a number
+
+1. In Telnyx, route the number's inbound calls to the same Voice API application.
+2. Set `VOIP_INBOUND_COST_PER_MINUTE` to what Telnyx charges for an incoming minute on that number.
+   The rate deck prices outgoing calls only; until this is set no number can be switched on.
+3. Set `VOIP_INBOUND_ENABLED=true`.
+4. In the dashboard, Phone > Numbers: tick "Takes calls", then choose who rings, hours, language,
+   project, and what is kept.
+
+A caller hears ringing until somebody answers in the dialer. The call is priced like an outgoing one,
+with credits held before the line is connected; no credits means it is not connected. A message left
+on voicemail is held for two minutes of line and recording, and is taken only on a number whose consent
+is set to notice only: the message path speaks a notice but cannot ask for the key. Forwarding is not available: the carrier
+adapter has no way to bridge two legs, and no hold covers the second one.
+
 ## Compliance and go-live checklist
 
 Contractual and account-side items that code cannot do for you:
 
 - [ ] Telnyx **DPA** signed for the account that carries production traffic.
 - [ ] Data residency confirmed: Telnyx region used for media and recordings (EU/Frankfurt), and where call detail records are stored.
-- [ ] `VOIP_RECORDING_ENABLED` set deliberately in production (default is off; recording stays off per call until the org opts in and the recipient consents).
+- [ ] `VOIP_RECORDING_ENABLED` set deliberately in production (default is off; recording stays off per call until the org opts in and the recipient consents). Set to `true` on 22 Dec 2026. With it on, also set `VOIP_RECORDING_COST_PER_MINUTE`, or recorded calls are priced as if recording were free.
 - [ ] Caller ID: the default line shown on the Numbers page matches the number verified at Telnyx.
 - [ ] Balance alert configured at Telnyx (a dry balance fails calls at the carrier, not in our UI).
 - [ ] After the first real call, read the usage probe log lines to learn the per-call cost shape before enabling the cost reconciler.

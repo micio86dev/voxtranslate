@@ -53,6 +53,10 @@ pub struct BuyBody {
     country: String,
     #[serde(default)]
     area_code: Option<String>,
+    /// The type searched for. Without it a toll-free offer was looked up among local numbers
+    /// and refused as no longer available.
+    #[serde(default)]
+    kind: Option<String>,
     /// The caller's key. The same key must buy the same number once, however many times a
     /// flaky network makes the client retry.
     purchase_key: String,
@@ -116,6 +120,23 @@ pub async fn search(
         .await
         .map_err(provider_err)?;
 
+    // What a regulator will ask for, BEFORE anything is paid. The offer itself rarely says, so
+    // the carrier's own list for this country and type is read. `null` = it could not be read,
+    // which the page says; an empty list means nothing is asked.
+    let documents: Option<Vec<String>> = provider(&state)?
+        .list_requirements(&crate::telephony::RequirementQuery {
+            country: q.country.clone(),
+            kind: q
+                .kind
+                .as_deref()
+                .map_or(NumberKind::Local, NumberKind::parse),
+            action: crate::telephony::RequirementAction::Ordering,
+        })
+        .await
+        .map(|specs| specs.into_iter().map(|s| s.name).collect())
+        .map_err(|e| tracing::warn!(error = %e, "could not read a number's requirements"))
+        .ok();
+
     // Only customer prices cross the boundary. What the carrier charges us is ours, the
     // same rule `CallDetailRow` follows for a call's provider cost.
     let priced: Vec<_> = offers
@@ -139,11 +160,15 @@ pub async fn search(
                 "total_due_now": (monthly + setup).to_string(),
                 "currency": o.currency,
                 "regulatory_requirement": o.regulatory_requirement,
+                // null = the carrier did not say. Never rendered as "no".
+                "sms": (!o.features.is_empty()).then(|| o.features.iter().any(|f| f == "sms")),
+                "emergency": (!o.features.is_empty())
+                    .then(|| o.features.iter().any(|f| f == "emergency")),
             }))
         })
         .collect::<Result<_, Response>>()?;
 
-    Ok(Json(json!({ "offers": priced })).into_response())
+    Ok(Json(json!({ "offers": priced, "required_documents": documents })).into_response())
 }
 
 /// Find the offer for one specific number, so the price comes from the carrier rather than
@@ -157,7 +182,7 @@ async fn offer_for(state: &AppState, body: &BuyBody) -> Result<NumberOffer, Resp
         .search_numbers(NumberSearch {
             country: body.country.clone(),
             area_code: body.area_code.clone(),
-            kind: None,
+            kind: body.kind.as_deref().map(NumberKind::parse),
             limit: 10,
         })
         .await
@@ -262,6 +287,11 @@ pub async fn buy(
         .await
         .map_err(provider_err)?;
 
+    // The carrier took the order and refused it in the same breath: nothing was bought.
+    if bought.status == NumberStatus::Failed {
+        return Err(refuse(StatusCode::CONFLICT, "number_unavailable"));
+    }
+
     let mut tx = pool.begin().await.map_err(db_err)?;
     // Setup fee plus the first month, charged once. The next monthly charge is the renewal
     // thirty days out, so no month is billed twice.
@@ -289,15 +319,25 @@ pub async fn buy(
                 // The number is already bought at this point. Releasing it immediately is
                 // the honest repair: we do not keep something the customer cannot pay for,
                 // and we do not bill them for it either.
-                let _ = provider(&state)?
-                    .release_number(&bought.provider_number_id)
-                    .await;
+                if let Err(e) = provider(&state)?
+                    .release_number(&bought.provider_number_id, dest.as_str())
+                    .await
+                {
+                    tracing::error!(
+                        error = %e,
+                        provider_number_id = %bought.provider_number_id.0,
+                        "ORPHANED NUMBER: bought at the carrier, not paid for, and the release failed"
+                    );
+                }
                 return Err(refuse(StatusCode::PAYMENT_REQUIRED, "insufficient_credits"));
             }
         }
     }
 
-    let status = if bought.regulatory_requirement.is_some() {
+    // An order still in progress goes to the same sweep as one waiting on paperwork: both are
+    // settled by asking the carrier. `ordering` on its own is a state nothing ever revisits.
+    let waiting = bought.status == NumberStatus::Ordering && bought.order.is_some();
+    let status = if bought.regulatory_requirement.is_some() || waiting {
         NumberStatus::PendingRegulatory
     } else {
         bought.status
@@ -362,7 +402,7 @@ pub async fn buy(
             // logged at error level with the carrier's own id.
             tracing::error!(error = %e, "number bought but not recorded; releasing it");
             if let Err(re) = provider(&state)?
-                .release_number(&bought.provider_number_id)
+                .release_number(&bought.provider_number_id, dest.as_str())
                 .await
             {
                 tracing::error!(
@@ -521,7 +561,7 @@ pub async fn release(
 
     if let Some(id) = provider_number_id {
         provider(&state)?
-            .release_number(&ProviderNumberId(id))
+            .release_number(&ProviderNumberId(id), &e164)
             .await
             .map_err(provider_err)?;
     }
@@ -564,11 +604,12 @@ pub async fn release(
 async fn provider_release(
     provider: Option<&dyn crate::telephony::TelephonyProvider>,
     provider_number_id: &str,
+    e164: &str,
 ) -> bool {
     let Some(p) = provider else {
         return false;
     };
-    p.release_number(&ProviderNumberId(provider_number_id.to_string()))
+    p.release_number(&ProviderNumberId(provider_number_id.to_string()), e164)
         .await
         .is_ok()
 }
@@ -617,7 +658,7 @@ pub async fn renew_due(
         // request, never as a consequence of an unpaid renewal (that suspends, see below).
         if cancel_at_period_end {
             let released = match provider_number_id {
-                Some(pid) => provider_release(provider, &pid).await,
+                Some(pid) => provider_release(provider, &pid, &e164).await,
                 None => true,
             };
             if released {
@@ -774,6 +815,87 @@ pub async fn set_renewal(
     Ok(Json(json!({ "cancel_at_period_end": body.cancel, "ends_at": ends_at })).into_response())
 }
 
+/// Forwarding is not executed, so it may no longer be CHOSEN. A number that already says so
+/// keeps it, and can still be saved, until somebody changes it.
+///
+/// What is missing: the carrier adapter has no way to bridge two legs, and the second leg
+/// would cost money that no hold covers.
+async fn refuse_new_forward(
+    pool: &crate::db::Pool,
+    current: &'static str,
+    number_id: Uuid,
+) -> Result<(), Response> {
+    let now: Option<String> = sqlx::query_scalar(current)
+        .bind(number_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(db_err)?;
+    if now.as_deref() == Some("forward") {
+        return Ok(());
+    }
+    Err(refuse(StatusCode::CONFLICT, "forward_not_supported"))
+}
+
+/// Why no number here can take calls yet, or `None` when they can.
+pub fn inbound_blocker(state: &AppState) -> Option<&'static str> {
+    match state.config.voip.as_ref() {
+        Some(c) if !c.inbound_enabled => Some("inbound_unavailable"),
+        Some(c) if c.inbound_cost_per_minute <= 0.0 => Some("inbound_price_missing"),
+        Some(_) => None,
+        None => Some("inbound_unavailable"),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InboundBody {
+    enabled: bool,
+}
+
+/// `PUT …/voip/numbers/{id}/inbound` (admin+) — take calls on this number, or stop.
+pub async fn set_inbound(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((org_id, number_id)): Path<(Uuid, Uuid)>,
+    Json(body): Json<InboundBody>,
+) -> Result<Response, Response> {
+    let pool = require_pool(&state)?;
+    require_role(pool, org_id, user.user_id, ADMIN).await?;
+    if body.enabled {
+        if let Some(why) = inbound_blocker(&state) {
+            return Err(refuse(StatusCode::CONFLICT, why));
+        }
+    }
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM voip_numbers WHERE id = $1 AND org_id = $2")
+            .bind(number_id)
+            .bind(org_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(db_err)?;
+    match status.as_deref() {
+        None => return Err(not_found("number not found")),
+        Some("active") => {}
+        Some(_) if body.enabled => return Err(refuse(StatusCode::CONFLICT, "number_not_active")),
+        Some(_) => {}
+    }
+    sqlx::query("UPDATE voip_numbers SET inbound_enabled = $2, updated_at = now() WHERE id = $1")
+        .bind(number_id)
+        .bind(body.enabled)
+        .execute(pool)
+        .await
+        .map_err(db_err)?;
+    log_audit_event(
+        pool,
+        org_id,
+        user.user_id,
+        "voip.number.inbound_changed",
+        "voip_number",
+        number_id,
+        json!({ "enabled": body.enabled }),
+    );
+    Ok(Json(json!({ "inbound_enabled": body.enabled })).into_response())
+}
+
 #[derive(Debug, Deserialize)]
 pub struct RoutingBody {
     /// `owners` | `users` | `team`.
@@ -790,6 +912,14 @@ pub struct RoutingBody {
     forward_to: Option<String>,
     #[serde(default)]
     stranger_language: Option<String>,
+    #[serde(default)]
+    project_id: Option<Uuid>,
+    #[serde(default)]
+    record: bool,
+    #[serde(default)]
+    transcribe: bool,
+    #[serde(default)]
+    consent_policy: Option<String>,
 }
 
 /// `GET …/voip/numbers/{id}/routing` — what happens when somebody calls this number.
@@ -812,11 +942,10 @@ pub async fn get_routing(
         return Err(not_found("number not found"));
     }
 
-    let row: Option<crate::voip::inbound::RoutingRow> = sqlx::query_as(
-        "SELECT ring_mode, ring_user_ids, ring_team_id, ring_seconds, no_answer_action,
-                forward_to, stranger_language
-           FROM voip_number_routing WHERE number_id = $1",
-    )
+    let row: Option<crate::voip::inbound::RoutingRow> = sqlx::query_as(&format!(
+        "SELECT {} FROM voip_number_routing WHERE number_id = $1",
+        crate::voip::inbound::ROUTING_COLUMNS
+    ))
     .bind(number_id)
     .fetch_optional(pool)
     .await
@@ -883,12 +1012,56 @@ pub async fn put_routing(
     if owns.is_none() {
         return Err(not_found("number not found"));
     }
+    if body.no_answer_action == "forward" {
+        refuse_new_forward(
+            pool,
+            "SELECT no_answer_action FROM voip_number_routing WHERE number_id = $1",
+            number_id,
+        )
+        .await?;
+    }
+    // Only our own people and teams can be rung: the notification names who is calling.
+    let ours: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS (
+                    SELECT 1 FROM unnest($2::uuid[]) AS u(id)
+                     WHERE NOT EXISTS (SELECT 1 FROM organization_members m
+                                        WHERE m.org_id = $1 AND m.user_id = u.id))
+            AND ($3::uuid IS NULL
+                 OR EXISTS (SELECT 1 FROM teams t WHERE t.id = $3 AND t.org_id = $1))",
+    )
+    .bind(org_id)
+    .bind(&body.ring_user_ids)
+    .bind(body.ring_team_id)
+    .fetch_one(pool)
+    .await
+    .map_err(db_err)?;
+    if !ours {
+        return Err(refuse(StatusCode::BAD_REQUEST, "ring_target_not_in_org"));
+    }
+    let consent = body.consent_policy.as_deref().unwrap_or("press_key");
+    if !matches!(consent, "notice_only" | "press_key") {
+        return Err(refuse(StatusCode::BAD_REQUEST, "invalid_consent_policy"));
+    }
+    if let Some(project) = body.project_id {
+        let ours: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM projects WHERE id = $1 AND org_id = $2)",
+        )
+        .bind(project)
+        .bind(org_id)
+        .fetch_one(pool)
+        .await
+        .map_err(db_err)?;
+        if !ours {
+            return Err(refuse(StatusCode::BAD_REQUEST, "project_not_in_org"));
+        }
+    }
 
     sqlx::query(
         "INSERT INTO voip_number_routing
             (number_id, org_id, ring_mode, ring_user_ids, ring_team_id, ring_seconds,
-             no_answer_action, forward_to, stranger_language)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             no_answer_action, forward_to, stranger_language, project_id, record, transcribe,
+             consent_policy)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
          ON CONFLICT (number_id) DO UPDATE SET
             ring_mode = EXCLUDED.ring_mode,
             ring_user_ids = EXCLUDED.ring_user_ids,
@@ -897,6 +1070,10 @@ pub async fn put_routing(
             no_answer_action = EXCLUDED.no_answer_action,
             forward_to = EXCLUDED.forward_to,
             stranger_language = EXCLUDED.stranger_language,
+            project_id = EXCLUDED.project_id,
+            record = EXCLUDED.record,
+            transcribe = EXCLUDED.transcribe,
+            consent_policy = EXCLUDED.consent_policy,
             updated_at = now()",
     )
     .bind(number_id)
@@ -908,6 +1085,10 @@ pub async fn put_routing(
     .bind(&body.no_answer_action)
     .bind(forward_to.as_deref())
     .bind(body.stranger_language.as_deref())
+    .bind(body.project_id)
+    .bind(body.record)
+    .bind(body.transcribe)
+    .bind(consent)
     .execute(pool)
     .await
     .map_err(db_err)?;
@@ -1017,6 +1198,14 @@ pub async fn put_hours(
             .map_err(db_err)?;
     if owns.is_none() {
         return Err(not_found("number not found"));
+    }
+    if body.closed_action == "forward" {
+        refuse_new_forward(
+            pool,
+            "SELECT closed_action FROM voip_business_hours WHERE number_id = $1",
+            number_id,
+        )
+        .await?;
     }
 
     // Padded to seven days with "closed". A short week is stored as what it means rather

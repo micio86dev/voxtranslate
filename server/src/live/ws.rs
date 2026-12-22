@@ -1197,6 +1197,7 @@ async fn start_speaking(
             speaker_user_id: auth.user_id,
             glossary: None,
             segmentation: None,
+            standing_target: None,
         };
         let build_deps = || SessionDeps {
             rooms: state.rooms.clone(),

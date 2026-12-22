@@ -344,15 +344,12 @@ pub struct RateLookup {
     pub age_secs: Option<i64>,
 }
 
-/// Longest-prefix rate lookup with origination preference and a stale window.
-/// `None` rate refuses the call (R5). Logs the quote key so a refusal is explainable.
-pub async fn lookup_rate_detailed(
+/// Every deck row sharing the longest prefix that matches `dest`.
+async fn deck_candidates(
     pool: &Pool,
     provider: &str,
     dest: &E164,
-    origin_digits: Option<&str>,
-    cfg: &VoipConfig,
-) -> Result<RateLookup, sqlx::Error> {
+) -> Result<Vec<Rate>, sqlx::Error> {
     let rows: Vec<(String, String, Decimal, String, chrono::DateTime<Utc>)> = sqlx::query_as(
         "WITH best AS (
              SELECT max(length(prefix)) AS len FROM voip_rates
@@ -367,8 +364,7 @@ pub async fn lookup_rate_detailed(
     .fetch_all(pool)
     .await?;
 
-    let now = Utc::now();
-    let candidates: Vec<Rate> = rows
+    Ok(rows
         .into_iter()
         .map(
             |(prefix, origination, cost_per_minute, description, fetched_at)| Rate {
@@ -379,9 +375,86 @@ pub async fn lookup_rate_detailed(
                 fetched_at,
                 origination,
                 stale: false,
+                observed: false,
             },
         )
-        .collect();
+        .collect())
+}
+
+/// The deck row a call to `dest` is priced from, whatever its
+/// age: the row an observed price stands in for.
+pub(crate) async fn deck_row(
+    pool: &Pool,
+    provider: &str,
+    dest: &E164,
+    origin_digits: Option<&str>,
+) -> Result<Option<Rate>, sqlx::Error> {
+    let any_age = pricing::RateFreshness {
+        fresh_max: Duration::days(365_000),
+        stale_max: Duration::days(365_000),
+        margin: Decimal::ZERO,
+    };
+    let rows = deck_candidates(pool, provider, dest).await?;
+    Ok(pricing::pick_rate(rows, origin_digits, Utc::now(), any_age).ok())
+}
+
+/// Replace a deck price with the one the carrier was seen to charge, when that is newer.
+///
+/// The deck is a file downloaded by hand, and its age is paid for by the customer: past a
+/// month it carries a 25% safety margin. A call the carrier has already invoiced for the same
+/// row is better evidence — whether it came out dearer or cheaper — for as long as it is
+/// itself recent.
+async fn apply_observed_rate(
+    pool: &Pool,
+    provider: &str,
+    rows: &mut [Rate],
+    fresh_max: Duration,
+) -> Result<(), sqlx::Error> {
+    let Some(prefix) = rows.first().map(|r| r.prefix.clone()) else {
+        return Ok(());
+    };
+    let seen: Vec<(String, Decimal, chrono::DateTime<Utc>)> = sqlx::query_as(
+        "SELECT origination, rate_per_minute, observed_at FROM voip_rate_observations
+          WHERE provider = $1 AND prefix = $2 AND rate_per_minute > 0
+            AND observed_at > now() - make_interval(secs => $3)",
+    )
+    .bind(provider)
+    .bind(&prefix)
+    .bind(fresh_max.num_seconds() as f64)
+    .fetch_all(pool)
+    .await?;
+    for (origination, rate, at) in seen {
+        for r in rows
+            .iter_mut()
+            .filter(|r| r.origination == origination && at > r.fetched_at)
+        {
+            r.cost_per_minute = rate;
+            r.raw_cost_per_minute = rate;
+            r.fetched_at = at;
+            r.observed = true;
+        }
+    }
+    Ok(())
+}
+
+/// Longest-prefix rate lookup with origination preference and a stale window.
+/// `None` rate refuses the call (R5). Logs the quote key so a refusal is explainable.
+pub async fn lookup_rate_detailed(
+    pool: &Pool,
+    provider: &str,
+    dest: &E164,
+    origin_digits: Option<&str>,
+    cfg: &VoipConfig,
+) -> Result<RateLookup, sqlx::Error> {
+    let now = Utc::now();
+    let mut candidates = deck_candidates(pool, provider, dest).await?;
+    apply_observed_rate(
+        pool,
+        provider,
+        &mut candidates,
+        Duration::seconds(cfg.rate_max_age_secs.max(1)),
+    )
+    .await?;
     let newest = candidates.iter().map(|r| r.fetched_at).max();
     let matched_prefix = candidates.first().map(|r| r.prefix.clone());
     let age_secs = newest.map(|t| now.signed_duration_since(t).num_seconds());
@@ -644,6 +717,19 @@ pub fn capture_reasons(cfg: &VoipConfig, org: &OrgSettings, opts: &DialOptions) 
     }
 }
 
+/// The commercial floor every quote is built on.
+///
+/// The larger of the two floors: the same multiplier is applied to every line, so a price
+/// that honours this one earns at least this much on the carrier leg BY ITSELF, for every
+/// destination. A prefix that is expensive to reach can never be carried by the margin on the
+/// translation. (A prefix whose price is unknown or too old is refused before this.)
+pub fn margin_policy(cfg: &VoipConfig) -> Result<MarginPolicy, pricing::PricingError> {
+    MarginPolicy::new(
+        pricing::usd_from_config(cfg.min_gross_margin.max(cfg.min_destination_margin)),
+        pricing::usd_from_config(cfg.cost_safety_buffer),
+    )
+}
+
 /// Price a call without placing it.
 #[allow(clippy::too_many_arguments)]
 pub fn build_quote(
@@ -657,11 +743,8 @@ pub fn build_quote(
         .rate
         .as_ref()
         .ok_or(VoipError::Refused(FailureReason::RateUnavailable))?;
-    let margin = MarginPolicy::new(
-        pricing::usd_from_config(cfg.min_gross_margin),
-        pricing::usd_from_config(cfg.cost_safety_buffer),
-    )
-    .map_err(|_| VoipError::Misconfigured("VOIP_MIN_GROSS_MARGIN / VOIP_COST_SAFETY_BUFFER"))?;
+    let margin = margin_policy(cfg)
+        .map_err(|_| VoipError::Misconfigured("VOIP_MIN_GROSS_MARGIN / VOIP_COST_SAFETY_BUFFER"))?;
 
     let cost = provider_cost(cfg, rate, engine, intent.recording);
     pricing::quote(&margin, cost, estimated_minutes)
@@ -736,11 +819,7 @@ pub async fn reprice_after_fallback(
         .await
         .ok()
         .flatten()?;
-    let margin = MarginPolicy::new(
-        pricing::usd_from_config(cfg.min_gross_margin),
-        pricing::usd_from_config(cfg.cost_safety_buffer),
-    )
-    .ok()?;
+    let margin = margin_policy(cfg).ok()?;
     let recording = recording_status != "none";
     let cost = provider_cost(cfg, &rate, fallback_engine, recording);
     let new_price = margin.price_per_minute(cost.total()).ok()?;
@@ -755,7 +834,8 @@ pub async fn reprice_after_fallback(
 
     let updated = sqlx::query(
         "UPDATE voip_calls
-         SET engine_id = $2, quoted_price_per_min = $3, updated_at = now()
+         SET engine_id = $2, quoted_price_per_min = $3, provider_cost_quote = $5,
+             updated_at = now()
          WHERE id = $1
            AND engine_id = $4
            AND status NOT IN ('completed', 'failed')
@@ -765,6 +845,7 @@ pub async fn reprice_after_fallback(
     .bind(&fallback_engine.id)
     .bind(new_price)
     .bind(requested_engine_id)
+    .bind(crate::voip::cost::cost_quote(&cost))
     .execute(pool)
     .await
     .ok()?;
@@ -812,7 +893,11 @@ pub async fn dial(
     // `session::PhonePeer::session_id` — the browser caller joins this same room by the
     // ordinary path and files its transcript under the room's id, so a call session with
     // an id of its own would split the conversation in half.
-    let room = format!("ph-{}", Uuid::new_v4().simple());
+    let room = format!(
+        "{}{}",
+        crate::voip::session::PHONE_ROOM_PREFIX,
+        Uuid::new_v4().simple()
+    );
     let peer = session::create_phone_peer(rooms, &room, &opts.engine_id, &opts.target_language)
         // A brand-new room name cannot be full; `Err` here means the room map is exhausted,
         // which is a capacity condition and reads as one.
@@ -887,9 +972,9 @@ pub async fn dial(
              quoted_price_per_min, recording_status, transcription_status,
              ai_analysis_requested, attempt_key, quote_snapshot,
              recording_reason, transcription_reason, ai_analysis_reason,
-             ai_summary_requested, ai_sentiment_requested)
+             ai_summary_requested, ai_sentiment_requested, provider_cost_quote)
          VALUES ($1, $2, $3, $4, $22, $5, $6, 'outbound', $7, $8, $9, $10, $11, $12, $13, $14,
-                 'created', $15, $16, $17, $18, $19, $20, $21, $23, $24, $25, $26, $27, $28, $29)
+                 'created', $15, $16, $17, $18, $19, $20, $21, $23, $24, $25, $26, $27, $28, $29, $30)
          ON CONFLICT (org_id, attempt_key) WHERE attempt_key IS NOT NULL DO NOTHING
          RETURNING id",
     )
@@ -918,7 +1003,7 @@ pub async fn dial(
     .bind(intent.ai_analysis)
     .bind(contact_id)
     .bind(opts.attempt_key.as_deref())
-    .bind(quote_snapshot(opts, quote, &world.rate_detail))
+    .bind(quote_snapshot(opts, quote, world))
     .bind(reasons.recording)
     .bind(reasons.transcription)
     .bind(reasons.ai_analysis)
@@ -926,6 +1011,7 @@ pub async fn dial(
     // org's, and neither exists without a transcript (`intent.ai_analysis` already says so).
     .bind(intent.ai_analysis && opts.ai_summary && world.org.ai_summary_enabled)
     .bind(intent.ai_analysis && opts.ai_sentiment && world.org.ai_sentiment_enabled)
+    .bind(crate::voip::cost::cost_quote(&quote.cost))
     .fetch_optional(&mut *tx)
     .await?;
     // `None` = a concurrent request with the same attempt key inserted first and the unique
@@ -980,6 +1066,7 @@ pub async fn dial(
         Some(user_id),
         &opts.engine_id,
         &opts.target_language,
+        Some(&opts.source_language),
     );
 
     // `client_state` is the call id: our own correlation id, echoed back on every webhook,
@@ -1033,8 +1120,14 @@ pub async fn dial(
 }
 
 /// What the customer was shown when they pressed Call, kept on the call.
-fn quote_snapshot(opts: &DialOptions, quote: &Quote, rate: &RateDetail) -> serde_json::Value {
+fn quote_snapshot(opts: &DialOptions, quote: &Quote, world: &DialWorld) -> serde_json::Value {
+    let rate = &world.rate_detail;
     serde_json::json!({
+        // The lines the caller was shown, so the finished call can show the same ones.
+        "breakdown": world
+            .rate
+            .as_ref()
+            .map(|r| pricing::breakdown(quote, r.raw_cost_per_minute).lines()),
         "engine_id": opts.engine_id,
         "price_per_minute": quote.price_per_minute.to_string(),
         "estimated_minutes": quote.estimated_minutes,
@@ -1198,13 +1291,14 @@ pub async fn warn_on_rate_deck(pool: &Pool, provider: &str, max_age_secs: i64) {
              `DATABASE_URL=… cargo run --bin voip-rates -- rates.csv` (docs/voip-telnyx-setup.md)."
         ),
         Ok(Some((rows, age))) if age > max_age => tracing::error!(
+            code = "voip_rate_deck_stale",
             %provider,
             rows,
             age_hours = age.num_hours(),
-            max_age_hours = max_age.num_hours(),
-            "VoIP rate deck is STALE — every call is being refused with `rate_unavailable`. \
-             Re-import it; a stale deck refuses calls rather than pricing them from numbers \
-             nobody has confirmed."
+            fresh_hours = max_age.num_hours(),
+            "VoIP rate deck is stale — calls are priced with a safety margin on top, and are \
+             refused once it passes VOIP_RATE_STALE_MAX_AGE_SECS. Re-import it. A destination \
+             the carrier has recently invoiced uses that price instead."
         ),
         // Loud before it bites, not after: a deck in its last fifth of life is one nobody
         // has to be surprised by. The whole point of this warning is that expiry stops
@@ -1214,7 +1308,7 @@ pub async fn warn_on_rate_deck(pool: &Pool, provider: &str, max_age_secs: i64) {
             rows,
             age_hours = age.num_hours(),
             expires_in_hours = (max_age - age).num_hours(),
-            "VoIP rate deck expires soon — re-import it before it starts refusing calls."
+            "VoIP rate deck goes stale soon — re-import it before a safety margin is added to every price."
         ),
         Ok(Some((rows, age))) => tracing::info!(
             %provider,
@@ -1314,6 +1408,7 @@ mod tests {
             fetched_at: Utc::now(),
             origination: String::new(),
             stale: false,
+            observed: false,
         }
     }
 
@@ -1709,6 +1804,23 @@ mod tests {
             Some("org_disabled"),
             "the reason must agree with the intent"
         );
+    }
+
+    #[test]
+    fn every_destination_earns_its_floor_on_the_carrier_leg_alone() {
+        let mut c = cfg();
+        c.min_gross_margin = 0.10;
+        c.min_destination_margin = 0.20;
+        for raw in ["0.0040", "0.0211", "0.3500", "0.9900"] {
+            let cost = provider_cost(&c, &rate(raw), &engine(0.0036), false);
+            let q = pricing::quote(&margin_policy(&c).unwrap(), cost.clone(), 10).unwrap();
+            let sold = pricing::breakdown(&q, cost.telephony).destination;
+            let margin = pricing::realised_margin(sold, cost.telephony).unwrap();
+            assert!(
+                margin >= Decimal::new(20, 2),
+                "prefix at {raw}: carrier leg earns only {margin}"
+            );
+        }
     }
 
     #[test]

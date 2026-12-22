@@ -81,6 +81,9 @@ struct MockState {
     play_error: Option<ProviderError>,
     deleted_recordings: Vec<String>,
     delete_recording_error: Option<ProviderError>,
+    /// Recordings the provider holds, by leg — for a delivery notice that was lost.
+    held_recordings: std::collections::HashMap<String, String>,
+    find_recording_error: Option<ProviderError>,
     recording_download_error: Option<ProviderError>,
     /// Numbers this fake carrier has sold, keyed by the idempotency key the caller used.
     /// Keyed by OUR key rather than by the number, because that is the property under
@@ -306,6 +309,23 @@ impl MockTelephonyProvider {
     /// Make the next delete fail, so erasure's abort-and-stay-retryable path is testable.
     pub fn fail_recording_deletes(&self, err: ProviderError) {
         self.lock().delete_recording_error = Some(err);
+    }
+
+    /// Give the provider a file for `leg` that it never announced.
+    pub fn hold_recording(&self, leg: &str, recording_id: &str) {
+        self.lock()
+            .held_recordings
+            .insert(leg.to_string(), recording_id.to_string());
+    }
+
+    /// Make every recording lookup fail.
+    pub fn fail_recording_lookups(&self, err: ProviderError) {
+        self.lock().find_recording_error = Some(err);
+    }
+
+    /// Let recording lookups answer again.
+    pub fn recover_recording_lookups(&self) {
+        self.lock().find_recording_error = None;
     }
 
     /// Make the next `recording_download_url` call fail, so the route's error handling is
@@ -589,6 +609,14 @@ impl TelephonyProvider for MockTelephonyProvider {
         Ok(())
     }
 
+    async fn find_recording(&self, leg: &LegId) -> Result<Option<String>, ProviderError> {
+        let st = self.lock();
+        if let Some(err) = st.find_recording_error.clone() {
+            return Err(err);
+        }
+        Ok(st.held_recordings.get(leg.as_str()).cloned())
+    }
+
     async fn recording_download_url(
         &self,
         recording_id: &str,
@@ -641,6 +669,7 @@ impl TelephonyProvider for MockTelephonyProvider {
                 // is exercised rather than only described.
                 regulatory_requirement: (i == 1)
                     .then(|| "A local address in this country is required.".to_string()),
+                features: vec!["voice".into(), "emergency".into()],
             })
             .collect())
     }
@@ -689,7 +718,11 @@ impl TelephonyProvider for MockTelephonyProvider {
         Ok(bought)
     }
 
-    async fn release_number(&self, id: &ProviderNumberId) -> Result<(), ProviderError> {
+    async fn release_number(
+        &self,
+        id: &ProviderNumberId,
+        _e164: &str,
+    ) -> Result<(), ProviderError> {
         let mut st = self.lock();
         st.sold
             .retain(|_, n| n.provider_number_id.as_str() != id.as_str());
@@ -976,6 +1009,7 @@ impl TelephonyProvider for MockTelephonyProvider {
                 recording_id: parsed.recording_id.clone().filter(|id| !id.is_empty()),
                 duration_secs: parsed.duration_secs.unwrap_or_default(),
             },
+            "gather_timed_out" => ProviderEventKind::GatherTimedOut,
             "dtmf" => match parsed.digit {
                 Some(d) => ProviderEventKind::Dtmf { digit: d },
                 None => {
@@ -1367,6 +1401,7 @@ mod tests {
                 leg_id: leg.clone(),
                 billed_seconds: 42,
                 cost: rust_decimal::Decimal::new(123, 4),
+                rate_per_minute: None,
                 codec: Some(MediaCodec::L16),
                 hangup_cause: Some(FailureReason::Unmapped),
             },

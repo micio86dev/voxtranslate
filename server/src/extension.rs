@@ -626,6 +626,7 @@ async fn handle_extension_session(socket: WebSocket, params: ExtParams, state: A
                                     // No room glossary for an extension session.
                                     glossary: None,
                                     segmentation: None,
+                                    standing_target: None,
                                 };
                                 let deps = SessionDeps {
                                     rooms: state.rooms.clone(),

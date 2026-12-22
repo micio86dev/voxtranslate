@@ -33,6 +33,7 @@ use std::time::Duration;
 use tokio::sync::mpsc::Receiver;
 use uuid::Uuid;
 
+use crate::db::Pool;
 use crate::deepgram::SpeakerCtx;
 use crate::engine::{EngineRegistry, SessionDeps, SessionOutcome, TranslationEngine};
 use crate::rooms::{Peer, PeerTx, Visibility, OUT_CHANNEL_CAP, PHONE_PEER_ID_PREFIX};
@@ -62,6 +63,9 @@ pub struct PendingLeg {
     /// What the telephone SPEAKS — the recipient's language. The engine translates out of
     /// this into the room's other languages, which is the caller's.
     pub phone_language: String,
+    /// What the operator speaks, when the call knows it. `None` for an inbound call nobody
+    /// has answered: both language columns hold the CALLER's language there.
+    pub operator_language: Option<String>,
     /// The phone peer's room channel. Everything the room sends this peer arrives here;
     /// [`media::pump`] keeps the one message a telephone can render.
     pub from_room: Receiver<String>,
@@ -78,12 +82,25 @@ impl LiveCalls {
         Self::default()
     }
 
+    /// Who picked up speaks this: the caller is translated into it from now on. A call that came
+    /// in is parked before anybody has answered, so it cannot be known earlier.
+    pub fn set_operator_language(&self, call_id: Uuid, language: &str) {
+        if let Some(leg) = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(&call_id)
+        {
+            leg.operator_language = Some(language.to_string());
+        }
+    }
+
     /// Park a leg. Replacing an existing entry for the same call is deliberate: a
     /// reconnect after a media drop re-parks, and the stale receiver should go.
     pub fn park(&self, leg: PendingLeg) {
         self.pending
             .lock()
-            .expect("live calls poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(leg.call_id, leg);
     }
 
@@ -92,7 +109,7 @@ impl LiveCalls {
     pub fn take(&self, call_id: Uuid) -> Option<PendingLeg> {
         self.pending
             .lock()
-            .expect("live calls poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&call_id)
     }
 
@@ -101,7 +118,10 @@ impl LiveCalls {
     /// The ticket is minted against these two, and minting must not consume the leg — the
     /// socket that redeems the ticket is what claims it.
     pub fn peek(&self, call_id: Uuid) -> Option<(String, String)> {
-        let m = self.pending.lock().expect("live calls poisoned");
+        let m = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         m.get(&call_id).map(|l| (l.room.clone(), l.peer_id.clone()))
     }
 
@@ -112,7 +132,10 @@ impl LiveCalls {
     }
 
     pub fn len(&self) -> usize {
-        self.pending.lock().expect("live calls poisoned").len()
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -235,6 +258,7 @@ impl LiveCalls {
         user_id: Option<Uuid>,
         engine_id: &str,
         phone_language: &str,
+        operator_language: Option<&str>,
     ) {
         self.park(PendingLeg {
             call_id,
@@ -246,6 +270,7 @@ impl LiveCalls {
             conn: peer.conn,
             engine_id: engine_id.to_string(),
             phone_language: phone_language.to_string(),
+            operator_language: operator_language.map(str::to_string),
             from_room: peer.from_room,
         });
     }
@@ -382,6 +407,80 @@ async fn reprice_fallback(
     }
 }
 
+/// Every phone call's room is named with this prefix and a random id.
+pub const PHONE_ROOM_PREFIX: &str = "ph-";
+
+/// The call behind a phone room, as a browser joining that room needs to know it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhoneRoom {
+    pub call_id: Uuid,
+    pub org_id: Uuid,
+    /// The tier the call is priced and translated on. Not the joiner's to choose.
+    pub engine_id: String,
+    pub live: bool,
+}
+
+/// Look up the call a room belongs to. `None` for any room that is not a phone call's, which
+/// includes one a person happened to name `ph-…` themselves.
+pub async fn phone_room(pool: &Pool, room: &str) -> Result<Option<PhoneRoom>, sqlx::Error> {
+    if !room.starts_with(PHONE_ROOM_PREFIX) {
+        return Ok(None);
+    }
+    let row: Option<(Uuid, Uuid, String, bool)> = sqlx::query_as(
+        "SELECT c.id, c.org_id, c.engine_id, c.status NOT IN ('completed', 'failed')
+           FROM voip_calls c JOIN call_sessions s ON s.id = c.session_id
+          WHERE s.room = $1 AND s.kind = 'phone'
+          ORDER BY c.started_at DESC LIMIT 1",
+    )
+    .bind(room)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(call_id, org_id, engine_id, live)| PhoneRoom {
+        call_id,
+        org_id,
+        engine_id,
+        live,
+    }))
+}
+
+/// Whether a call has finished. A call that no longer exists has.
+pub async fn call_is_over(pool: &Pool, call_id: Uuid) -> Result<bool, sqlx::Error> {
+    let over: Option<bool> = sqlx::query_scalar(
+        "SELECT status IN ('completed', 'failed') FROM voip_calls WHERE id = $1",
+    )
+    .bind(call_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(over.unwrap_or(true))
+}
+
+/// Whether `user_id` belongs to the organisation, in any role.
+pub async fn is_org_member(pool: &Pool, org_id: Uuid, user_id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM organization_members WHERE org_id = $1 AND user_id = $2)",
+    )
+    .bind(org_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Why a browser may not enter a phone room, as the code its client shows.
+///
+/// The room name used to be the whole key: anyone holding it could listen in on a customer's
+/// telephone call. Now it takes a member of the organisation that placed the call. The one
+/// exception is a deployment that offers video, where the recipient is INVITED by a signed
+/// link and arrives without an account.
+pub fn refuse_phone_room(room: &PhoneRoom, is_member: bool, video: bool) -> Option<&'static str> {
+    if !room.live {
+        return Some("call_ended");
+    }
+    if !is_member && !video {
+        return Some("not_a_member");
+    }
+    None
+}
+
 /// Take the phone leg out of its room and tell the room it is over.
 ///
 /// Broadcasts [`ServerMessage::PeerLeft`] then [`ServerMessage::PhoneCallEnded`] — in that
@@ -499,6 +598,9 @@ where
         // should land fast, and a clipped sentence is a caption problem rather than a beat
         // of silence.
         segmentation: None,
+        // The operator's language, whether or not their browser is in the room: without it
+        // a call nobody has joined yet translates and transcribes nothing at all.
+        standing_target: leg.operator_language.clone(),
     };
 
     // **The transcript service is withheld unless this call may keep words.**
@@ -1142,6 +1244,7 @@ mod tests {
             conn: Uuid::new_v4(),
             engine_id: "standard".into(),
             phone_language: "zh".into(),
+            operator_language: None,
             from_room: rx,
         });
     }
@@ -1296,11 +1399,13 @@ mod tests {
             Some(Uuid::new_v4()),
             "standard",
             "zh",
+            Some("it"),
         );
 
         let parked = live.take(call_id).expect("parked under its call id");
         assert_eq!(parked.session_id, session_id);
         assert_eq!(parked.phone_language, "zh");
+        assert_eq!(parked.operator_language.as_deref(), Some("it"));
         assert!(
             parked.user_id.is_some(),
             "the CALLER is recorded on the leg even though the phone peer has no account"
@@ -1379,6 +1484,7 @@ mod tests {
             speaker_user_id: None,
             glossary: None,
             segmentation: None,
+            standing_target: None,
         };
         let build_deps = move || SessionDeps {
             rooms: rooms.clone(),
@@ -1565,6 +1671,7 @@ mod tests {
             conn: Uuid::new_v4(),
             engine_id: "standard".into(),
             phone_language: "zh".into(),
+            operator_language: None,
             from_room: rx,
         };
 

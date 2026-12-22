@@ -255,6 +255,110 @@ impl TelnyxProvider {
 /// pipeline verbatim on every failure.
 const MAX_ERROR_DETAIL: usize = 400;
 
+/// The record type that carries a leg's termination cost.
+const CDR_RECORD_TYPE: &str = "sip-trunking";
+/// Rows asked for at a time, and how many pages are read when the leg filter is refused.
+const CDR_PAGE: usize = 50;
+const CDR_SCAN_PAGES: u32 = 4;
+
+fn detail_rows(body: &Value) -> Result<&Vec<Value>, ProviderError> {
+    body.get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ProviderError::Malformed {
+            detail: "detail records missing \"data\"".to_string(),
+        })
+}
+
+/// A money field, which this API sends as a string.
+fn decimal_field(row: &Value, name: &str) -> Option<Decimal> {
+    match row.get(name)? {
+        Value::String(s) => s.trim().parse().ok(),
+        Value::Number(n) => n.to_string().parse().ok(),
+        _ => None,
+    }
+}
+
+/// The cost of `leg`, from a page of detail records. Pure.
+///
+/// Refuses rather than guesses: a record of ours whose cost cannot be read, is negative, or
+/// is not in dollars is an error, never a zero — a zero reads as "this call was free", and
+/// everything downstream of it (margin, alerts, the learned rate) would believe it.
+fn cdr_for_leg(body: &Value, leg: &LegId) -> Result<Option<Cdr>, ProviderError> {
+    let ours: Vec<&Value> = detail_rows(body)?
+        .iter()
+        .filter(|r| r.get("call_control_id").and_then(Value::as_str) == Some(leg.as_str()))
+        .collect();
+    if ours.is_empty() {
+        return Ok(None);
+    }
+    let malformed = |what: &str| ProviderError::Malformed {
+        detail: format!("detail record: {what}"),
+    };
+    let (mut cost, mut billed, mut rate) = (Decimal::ZERO, 0u64, None);
+    for r in ours {
+        match r.get("currency").and_then(Value::as_str) {
+            Some(c) if c.eq_ignore_ascii_case("USD") => {}
+            _ => return Err(malformed("cost is not in USD")),
+        }
+        // Present but empty = the call is there and has not been priced yet.
+        if r.get("cost")
+            .is_none_or(|c| c.is_null() || c.as_str() == Some(""))
+        {
+            return Ok(None);
+        }
+        let c = decimal_field(r, "cost").ok_or_else(|| malformed("unreadable cost"))?;
+        if c < Decimal::ZERO {
+            return Err(malformed("negative cost"));
+        }
+        cost += c;
+        billed += r.get("billed_sec").and_then(Value::as_u64).unwrap_or(0);
+        rate = rate.or(decimal_field(r, "rate").filter(|r| *r > Decimal::ZERO));
+    }
+    Ok(Some(Cdr {
+        leg_id: leg.clone(),
+        billed_seconds: billed,
+        cost,
+        rate_per_minute: rate,
+        codec: None,
+        hangup_cause: None,
+    }))
+}
+
+/// How many pages of recordings a lookup reads before giving up (100 each).
+const RECORDING_LOOKUP_PAGES: u32 = 5;
+
+/// The id of the recording made on `leg`, from a page of `GET /v2/recordings`.
+fn recording_for_leg(rows: &[Value], leg: &str) -> Option<String> {
+    rows.iter()
+        .find(|r| r.get("call_control_id").and_then(Value::as_str) == Some(leg))
+        .and_then(|r| r.get("id").and_then(Value::as_str))
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+}
+
+/// `features: [{"name": "sms"}, …]` on an available number, as plain names.
+fn feature_names(item: &Value) -> Vec<String> {
+    item.get("features")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|f| f.get("name").and_then(Value::as_str).or_else(|| f.as_str()))
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+/// The id `e164` is held under, from `GET /v2/phone_numbers`. Matched here whatever the
+/// filter did: releasing somebody else's line cannot be undone.
+fn held_number_id(body: &Value, e164: &str) -> Option<String> {
+    body.get("data")?
+        .as_array()?
+        .iter()
+        .find(|n| n.get("phone_number").and_then(Value::as_str) == Some(e164))?
+        .get("id")?
+        .as_str()
+        .map(str::to_string)
+}
+
 /// Pick a download URL out of a `GET /v2/recordings/{id}` response's `data` object.
 ///
 /// mp3 is preferred over wav purely for size — both are equally valid per the schema.
@@ -915,6 +1019,9 @@ struct TelnyxPayload {
     digit: Option<String>,
     #[serde(default)]
     digits: Option<String>,
+    /// How a gather ended: `valid`, `invalid`, `timeout`, `call_hangup`…
+    #[serde(default)]
+    status: Option<String>,
     #[serde(default)]
     recording_urls: Option<Value>,
     #[serde(default)]
@@ -1009,6 +1116,22 @@ fn parse_number_order_event(event_type: &str, payload: &Value) -> ProviderEventK
     }
 }
 
+/// Whether [`normalise`] gives this event type a meaning of its own.
+fn is_modelled(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        "call.initiated"
+            | "call.answered"
+            | "call.hangup"
+            | "call.dtmf.received"
+            | "call.recording.saved"
+            | "call.recording.error"
+            | "streaming.started"
+            | "streaming.stopped"
+            | "streaming.failed"
+    )
+}
+
 /// Normalise a verified body into a domain event.
 fn normalise(body: &[u8]) -> Result<ProviderEvent, WebhookError> {
     let root: Value = serde_json::from_slice(body).map_err(|e| WebhookError::Malformed {
@@ -1043,14 +1166,38 @@ fn normalise(body: &[u8]) -> Result<ProviderEvent, WebhookError> {
         });
     }
 
-    let leg = env
-        .data
-        .payload
-        .call_control_id
-        .clone()
-        .ok_or_else(|| WebhookError::Malformed {
-            detail: "event has no call_control_id".into(),
-        })?;
+    // A cost notice is not modelled until its shape has been seen: log the field names once
+    // per event, never a value, so the day it is needed the evidence is in the log.
+    if env.data.event_type == "call.cost" {
+        let mut fields = Vec::new();
+        shape_of(
+            root.pointer("/data/payload").unwrap_or(&Value::Null),
+            "",
+            &mut fields,
+        );
+        tracing::info!(?fields, "call.cost event shape (names and types only)");
+    }
+    let Some(leg) = env.data.payload.call_control_id.clone() else {
+        // An event we act on is meaningless without its leg, and refusing it is right. One we
+        // do not model is simply not about a leg: refusing THAT tells the carrier a delivery
+        // failed, and it retries something that can never succeed.
+        if is_modelled(&env.data.event_type) {
+            return Err(WebhookError::Malformed {
+                detail: "event has no call_control_id".into(),
+            });
+        }
+        return Ok(ProviderEvent {
+            provider: TELNYX_ID,
+            detail: Default::default(),
+            event_id: env.data.id,
+            leg_id: LegId::new(""),
+            client_state: None,
+            occurred_at: env.data.occurred_at,
+            kind: ProviderEventKind::Unhandled {
+                raw_type: env.data.event_type,
+            },
+        });
+    };
 
     let kind = match env.data.event_type.as_str() {
         // Telnyx reports both directions as `call.initiated` and distinguishes them with
@@ -1096,6 +1243,26 @@ fn normalise(body: &[u8]) -> Result<ProviderEvent, WebhookError> {
                 .map(|ms| ms / 1000)
                 .unwrap_or_default(),
         },
+        // The end of the wait for a consent key. A key that arrived here and not (yet) as its
+        // own event is the same answer — whichever lands first settles the gate, and the
+        // other finds it closed. No key and a timeout is an answer too, and hearing it from
+        // the carrier beats waiting for our own sweep to notice.
+        "call.gather.ended" => {
+            let p = &env.data.payload;
+            match (
+                p.digits.as_deref().and_then(|d| d.chars().next()),
+                p.status.as_deref(),
+            ) {
+                (Some(digit), _) => ProviderEventKind::Dtmf { digit },
+                // The documented statuses are valid, invalid, call_hangup, cancelled and
+                // cancelled_amd: waiting in vain is `invalid` with no digits. `timeout` is
+                // accepted too, in case the carrier ever says what it means.
+                (None, Some("invalid" | "timeout")) => ProviderEventKind::GatherTimedOut,
+                _ => ProviderEventKind::Unhandled {
+                    raw_type: "call.gather.ended".into(),
+                },
+            }
+        }
         "call.dtmf.received" => {
             let raw = env
                 .data
@@ -1157,6 +1324,10 @@ fn gather_using_speak_body(
         "minimum_digits": 1,
         "maximum_digits": cfg.max_digits,
         "timeout_millis": cfg.timeout_secs.saturating_mul(1000),
+        // Asked ONCE. Left out, the carrier's default is three, so a recipient who pressed
+        // nothing (or the wrong key) heard the announcement again — over the conversation,
+        // because by then our own timeout had already settled the question and opened it.
+        "maximum_tries": 1,
     })
 }
 
@@ -1423,6 +1594,38 @@ impl TelephonyProvider for TelnyxProvider {
         self.action(leg, "record_stop", json!({})).await
     }
 
+    /// `GET /v2/recordings`, newest first, matched here on `call_control_id`.
+    ///
+    /// Matched on our side rather than with a filter: an unrecognised filter is a 4xx at best
+    /// and, at worst, ignored — which would hand one customer another customer's recording.
+    async fn find_recording(&self, leg: &LegId) -> Result<Option<String>, ProviderError> {
+        for page in 1..=RECORDING_LOOKUP_PAGES {
+            let q = [
+                ("page[size]".to_string(), "100".to_string()),
+                ("page[number]".to_string(), page.to_string()),
+            ];
+            let Some(body) = self.get_json("/v2/recordings", &q).await? else {
+                return Ok(None);
+            };
+            let Some(rows) = body.get("data").and_then(Value::as_array) else {
+                return Err(ProviderError::Malformed {
+                    detail: "recording list missing \"data\"".to_string(),
+                });
+            };
+            if let Some(id) = recording_for_leg(rows, leg.as_str()) {
+                return Ok(Some(id));
+            }
+            if rows.len() < 100 {
+                return Ok(None);
+            }
+        }
+        // More recordings than we looked through: not found is not the same as not there.
+        // Asking again will not help either, so it is not `Unavailable`.
+        Err(ProviderError::Unsupported {
+            operation: "look up a recording older than the most recent pages",
+        })
+    }
+
     /// `GET /v2/recordings/{recording_id}` → `data.download_urls.{mp3,wav}` — verified
     /// against developers.telnyx.com/api-reference/call-recordings/retrieve-a-call-recording
     /// (2026-09-16): both fields are optional strings, mp3 preferred here for size. The
@@ -1458,19 +1661,56 @@ impl TelephonyProvider for TelnyxProvider {
         }))
     }
 
-    /// Per-leg cost is **not** available from this provider synchronously.
+    /// The carrier's own record of a finished leg: `GET /v2/detail_records`.
     ///
-    /// Telnyx rates calls asynchronously and exposes the result through batched usage
-    /// reports, not on the hangup webhook. Rather than invent a parser for an endpoint
-    /// whose shape has not been confirmed against a live account, this reports the
-    /// capability as absent. The reconcile job then leaves
-    /// `voip_calls.actual_provider_cost_usd` NULL and the call shows as **unreconciled**
-    /// in the margin report — a visible gap, which is the whole point. Wiring the usage
-    /// report is a credential-dependent step, tracked in `docs/voip-telnyx-setup.md`.
-    async fn fetch_cdr(&self, _leg: &LegId) -> Result<Option<Cdr>, ProviderError> {
-        Err(ProviderError::Unsupported {
-            operation: "fetch a per-leg CDR synchronously",
-        })
+    /// Written against the shape a live account returned on 2026-12-22 (logged by
+    /// [`Self::probe_usage_reports`], names and types only), not against documentation.
+    ///
+    /// The match on `call_control_id` is made HERE whatever the filter did. If the filter is
+    /// not honoured the page holds other calls, and charging one call's cost to another would
+    /// be worse than having none; if it is refused outright, the most recent pages are read
+    /// instead. `Ok(None)` = not rated yet.
+    ///
+    /// This is the termination leg only. Voice API, media streaming and recording are billed
+    /// under other record types whose shape has not been seen — see the probe.
+    async fn fetch_cdr(&self, leg: &LegId) -> Result<Option<Cdr>, ProviderError> {
+        let base = [
+            (
+                "filter[record_type]".to_string(),
+                CDR_RECORD_TYPE.to_string(),
+            ),
+            ("page[size]".to_string(), CDR_PAGE.to_string()),
+        ];
+        let mut q = base.to_vec();
+        q.push(("filter[call_control_id]".into(), leg.as_str().into()));
+        match self.get_json("/v2/detail_records", &q).await {
+            Ok(Some(body)) => {
+                if let Some(cdr) = cdr_for_leg(&body, leg)? {
+                    return Ok(Some(cdr));
+                }
+                if detail_rows(&body)?.is_empty() {
+                    return Ok(None);
+                }
+                // Rows, none of them ours: the filter was ignored. Fall through and look.
+            }
+            Ok(None) => return Ok(None),
+            Err(ProviderError::DestinationRefused | ProviderError::Malformed { .. }) => {}
+            Err(e) => return Err(e),
+        }
+        for page in 1..=CDR_SCAN_PAGES {
+            let mut q = base.to_vec();
+            q.push(("page[number]".into(), page.to_string()));
+            let Some(body) = self.get_json("/v2/detail_records", &q).await? else {
+                return Ok(None);
+            };
+            if let Some(cdr) = cdr_for_leg(&body, leg)? {
+                return Ok(Some(cdr));
+            }
+            if detail_rows(&body)?.len() < CDR_PAGE {
+                break;
+            }
+        }
+        Ok(None)
     }
 
     /// **Not available from the API.** Verified against a live EU account:
@@ -1508,6 +1748,25 @@ impl TelephonyProvider for TelnyxProvider {
         let q = vec![rt, ("page[size]".to_string(), "1".to_string())];
         if let Some(v) = self.get_json("/v2/detail_records", &q).await? {
             shape_of(&v, "", &mut out.fields);
+        }
+        // The other things a call is billed for. Each is asked for on its own and a refusal is
+        // only a type this account does not have: the names are prefixed so the log says which
+        // record a field belongs to.
+        for kind in ["call-control", "media-streaming", "recording"] {
+            let q = [
+                ("filter[record_type]".to_string(), kind.to_string()),
+                ("page[size]".to_string(), "1".to_string()),
+            ];
+            if let Ok(Some(v)) = self.get_json("/v2/detail_records", &q).await {
+                let mut fields = Vec::new();
+                shape_of(&v, "", &mut fields);
+                out.fields.extend(
+                    fields
+                        .into_iter()
+                        .filter(|(n, _)| !n.starts_with("meta."))
+                        .map(|(n, t)| (format!("{kind}:{n}"), t)),
+                );
+            }
         }
         Ok(out)
     }
@@ -1597,6 +1856,9 @@ impl TelephonyProvider for TelnyxProvider {
                             .and_then(|t| t.as_str())
                             .is_some_and(|t| t.contains("regulatory"))
                     })
+                    // Published API text, not dashboard copy, so i18n does not apply: a code here
+                    // changed what existing API clients read and lost the name of the document.
+                    // The dashboard only checks that it is present and shows its own translation.
                     .map(|name| format!("Local documentation is required for {name}."));
 
                 Some(NumberOffer {
@@ -1615,6 +1877,7 @@ impl TelephonyProvider for TelnyxProvider {
                     setup_cost: setup,
                     currency,
                     regulatory_requirement: requirement,
+                    features: feature_names(item),
                 })
             })
             .collect())
@@ -1668,6 +1931,7 @@ impl TelephonyProvider for TelnyxProvider {
                 .and_then(|m| m.as_bool())
                 .and_then(|met| {
                     (!met).then(|| {
+                        // Same published field, same reason to leave the words alone.
                         "Regulatory documents are required before this number can carry calls."
                             .to_string()
                     })
@@ -1676,10 +1940,22 @@ impl TelephonyProvider for TelnyxProvider {
         })
     }
 
-    async fn release_number(&self, id: &ProviderNumberId) -> Result<(), ProviderError> {
-        // A number the carrier no longer has is already released; 404 is success, the same
-        // treatment `hangup` gives a call that has already ended.
-        self.delete_ok_if_missing(&format!("/v2/phone_numbers/{}", id.as_str()))
+    async fn release_number(&self, id: &ProviderNumberId, e164: &str) -> Result<(), ProviderError> {
+        // Look the line up by its number first. The id we stored comes from the ORDER, and an
+        // order's phone number is its own resource: deleting that id answers 404, which used
+        // to be read as "already released" while the carrier went on charging for the line.
+        let q = [("filter[phone_number]".to_string(), e164.to_string())];
+        let held = self
+            .get_json("/v2/phone_numbers", &q)
+            .await?
+            .and_then(|body| held_number_id(&body, e164));
+        // Not held under that number: try the stored id. A 404 there too means it is gone,
+        // the same treatment `hangup` gives a call that has already ended.
+        let target = held.as_deref().unwrap_or(id.as_str());
+        if target.is_empty() {
+            return Ok(());
+        }
+        self.delete_ok_if_missing(&format!("/v2/phone_numbers/{target}"))
             .await
     }
 
@@ -1953,19 +2229,9 @@ impl TelephonyProvider for TelnyxProvider {
     }
 }
 
-/// Map our language code to the provider's `speak` locale.
-///
-/// Telnyx wants a BCP-47 tag with a region (`it-IT`), while the rest of the product speaks
-/// bare ISO-639-1 (`it`). Anything already regioned is passed through, and anything with no
-/// known region falls back to English — which is exactly what
-/// [`crate::voip::consent::announcement`] already did to the TEXT, so the voice and the
-/// words stay in the same language instead of speaking Italian words with a Chinese voice.
-pub fn speak_language(lang: &str) -> String {
-    let l = lang.trim();
-    if l.contains('-') {
-        return l.to_string();
-    }
-    match l.to_lowercase().as_str() {
+/// The provider's `speak` locale for a language, or `None` when it has no voice for it.
+fn voice_locale(lang: &str) -> Option<&'static str> {
+    Some(match lang.trim().to_lowercase().as_str() {
         "ar" => "ar-SA",
         "bg" => "bg-BG",
         "ca" => "ca-ES",
@@ -2001,9 +2267,30 @@ pub fn speak_language(lang: &str) -> String {
         "uk" => "uk-UA",
         "vi" => "vi-VN",
         "zh" => "zh-CN",
-        _ => "en-US",
+        _ => return None,
+    })
+}
+
+/// Whether the carrier can say something in `lang` with a voice that speaks it.
+///
+/// [`crate::voip::consent`] asks BEFORE choosing the words. A notice we have in Bengali, read
+/// out by an American voice, is a notice nobody understood — and consent to it is worth
+/// nothing. Those are spoken in English instead, and recorded as having fallen back.
+pub fn has_voice(lang: &str) -> bool {
+    voice_locale(lang).is_some()
+}
+
+/// Map our language code to the provider's `speak` locale.
+///
+/// Telnyx wants a BCP-47 tag with a region (`it-IT`), while the rest of the product speaks
+/// bare ISO-639-1 (`it`). Anything already regioned is passed through; a language with no
+/// voice gets the English one, which matches the English words chosen for it.
+pub fn speak_language(lang: &str) -> String {
+    let l = lang.trim();
+    if l.contains('-') {
+        return l.to_string();
     }
-    .to_string()
+    voice_locale(l).unwrap_or("en-US").to_string()
 }
 
 #[cfg(test)]
@@ -2116,6 +2403,70 @@ mod tests {
     // Response shape verified against
     // developers.telnyx.com/api-reference/call-recordings/retrieve-a-call-recording
     // (2026-09-16): `data.download_urls.{mp3,wav}`, both optional strings.
+
+    #[test]
+    fn a_legs_cost_is_read_from_its_own_record_and_never_guessed() {
+        // The field names and types a live account returned on 2026-12-22.
+        let row = |leg: &str, cost: Value, currency: &str| {
+            json!({ "call_control_id": leg, "cost": cost, "currency": currency,
+                    "billed_sec": 60, "rate": "0.0211", "prefix": "34665" })
+        };
+        let leg = LegId::new("v3:ours");
+        let body = json!({ "data": [row("v3:other", json!("9.99"), "USD"),
+                                    row("v3:ours", json!("0.0211"), "USD")] });
+        let cdr = cdr_for_leg(&body, &leg).unwrap().expect("our record");
+        assert_eq!(cdr.cost, "0.0211".parse().unwrap());
+        assert_eq!(cdr.billed_seconds, 60);
+        assert_eq!(cdr.rate_per_minute, Some("0.0211".parse().unwrap()));
+
+        // Not there, or there and not priced yet: no answer, which is not a zero.
+        let none = json!({ "data": [row("v3:other", json!("9.99"), "USD")] });
+        assert_eq!(cdr_for_leg(&none, &leg).unwrap(), None);
+        let unrated = json!({ "data": [row("v3:ours", Value::Null, "USD")] });
+        assert_eq!(cdr_for_leg(&unrated, &leg).unwrap(), None);
+
+        // Ours, and not readable as dollars: refused.
+        for bad in [
+            row("v3:ours", json!("abc"), "USD"),
+            row("v3:ours", json!("-1"), "USD"),
+            row("v3:ours", json!("0.02"), "EUR"),
+        ] {
+            assert!(cdr_for_leg(&json!({ "data": [bad] }), &leg).is_err());
+        }
+        assert!(cdr_for_leg(&json!({}), &leg).is_err());
+    }
+
+    #[test]
+    fn a_line_is_released_by_its_number_and_never_somebody_elses() {
+        let body = json!({ "data": [
+            { "id": "other", "phone_number": "+390299999999" },
+            { "id": "held", "phone_number": "+390211111111" },
+        ]});
+        assert_eq!(
+            held_number_id(&body, "+390211111111").as_deref(),
+            Some("held")
+        );
+        assert_eq!(held_number_id(&body, "+390200000000"), None);
+        assert_eq!(held_number_id(&json!({}), "+390211111111"), None);
+        assert_eq!(
+            feature_names(&json!({ "features": [{ "name": "voice" }, { "name": "SMS" }] })),
+            vec!["voice", "sms"]
+        );
+        assert!(feature_names(&json!({})).is_empty());
+        assert_eq!(NumberStatus::parse("success"), NumberStatus::Active);
+        assert_eq!(NumberStatus::parse("failure"), NumberStatus::Failed);
+    }
+
+    #[test]
+    fn a_lost_recording_is_matched_on_its_own_leg_and_no_other() {
+        let rows = [
+            json!({ "id": "r-other", "call_control_id": "v3:someone-else" }),
+            json!({ "id": "r-1", "call_control_id": "v3:ours" }),
+        ];
+        assert_eq!(recording_for_leg(&rows, "v3:ours").as_deref(), Some("r-1"));
+        assert_eq!(recording_for_leg(&rows, "v3:nobody"), None);
+        assert_eq!(recording_for_leg(&[json!({ "id": "r" })], ""), None);
+    }
 
     #[test]
     fn recording_download_prefers_mp3_over_wav() {
@@ -2814,18 +3165,74 @@ mod tests {
         assert!(d.len() <= MAX_ERROR_DETAIL);
     }
 
-    #[tokio::test]
-    async fn a_per_leg_cdr_is_reported_as_unsupported_rather_than_faked() {
-        // The provider rates asynchronously through batched usage reports. Returning a
-        // made-up zero here would show every call at 100% margin, which is worse than
-        // showing it as unreconciled.
-        let p = TelnyxProvider::new(cfg(), 300);
+    #[test]
+    fn the_end_of_a_gather_is_an_answer_whichever_way_it_ended() {
+        let ended = |payload: Value| {
+            let mut p = json!({ "call_control_id": "v3:x" });
+            p.as_object_mut()
+                .unwrap()
+                .extend(payload.as_object().unwrap().clone());
+            normalise(
+                json!({ "data": { "id": "e", "event_type": "call.gather.ended",
+                                  "occurred_at": "2026-12-22T13:31:30Z", "payload": p } })
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap()
+            .kind
+        };
         assert_eq!(
-            p.fetch_cdr(&LegId::new("v3:x")).await.unwrap_err(),
-            ProviderError::Unsupported {
-                operation: "fetch a per-leg CDR synchronously"
+            ended(json!({ "digits": "1", "status": "valid" })),
+            ProviderEventKind::Dtmf { digit: '1' }
+        );
+        for nobody_answered in ["invalid", "timeout"] {
+            assert_eq!(
+                ended(json!({ "digits": "", "status": nobody_answered })),
+                ProviderEventKind::GatherTimedOut
+            );
+        }
+        assert_eq!(
+            ended(json!({ "digits": "7", "status": "invalid" })),
+            ProviderEventKind::Dtmf { digit: '7' },
+            "a wrong key is an answer"
+        );
+        // And the question is only ever asked once.
+        let body = gather_using_speak_body(
+            "x",
+            "it",
+            None,
+            &GatherConfig {
+                valid_digits: "1".into(),
+                max_digits: 1,
+                timeout_secs: 20,
+            },
+        );
+        assert_eq!(body["maximum_tries"], 1);
+        // Hung up, or stopped by us: not an answer to anything.
+        assert!(matches!(
+            ended(json!({ "digits": "", "status": "call_hangup" })),
+            ProviderEventKind::Unhandled { .. }
+        ));
+        assert!(matches!(
+            ended(json!({})),
+            ProviderEventKind::Unhandled { .. }
+        ));
+    }
+
+    #[test]
+    fn a_signed_event_that_is_not_about_a_leg_is_accepted_not_bounced_back() {
+        let body = json!({ "data": {
+            "id": "e", "event_type": "call.cost", "occurred_at": "2026-12-22T13:32:00Z",
+            "payload": { "total_cost": "0.0109" }
+        }});
+        let ev = normalise(body.to_string().as_bytes()).unwrap();
+        assert_eq!(
+            ev.kind,
+            ProviderEventKind::Unhandled {
+                raw_type: "call.cost".into()
             }
         );
+        assert_eq!(ev.leg_id.as_str(), "");
     }
 
     // ---- regulatory requirements (spec 0119) -----------------------------------

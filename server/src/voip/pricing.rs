@@ -317,7 +317,9 @@ pub struct QuoteBreakdown {
     pub destination: Usd,
     /// The extra charged because the deck row is older than the fresh window; zero if fresh.
     pub stale_margin: Usd,
-    /// Media streaming, recording, storage and anything else real, plus rounding.
+    /// Recording and its storage; zero when the call is not recorded.
+    pub recording: Usd,
+    /// Carrying the audio, anything else real, and the rounding of every line above.
     pub other: Usd,
     pub total: Usd,
     /// What the whole call costs us per minute, before markup.
@@ -344,7 +346,8 @@ pub fn breakdown(quote: &Quote, raw_telephony: Usd) -> QuoteBreakdown {
     let translation = share(quote.cost.translation);
     let destination = share(raw);
     let stale_margin = share(quote.cost.telephony - raw);
-    let other = total - translation - destination - stale_margin;
+    let recording = share(quote.cost.recording + quote.cost.storage);
+    let other = total - translation - destination - stale_margin - recording;
     let markup_amount = total - provider_cost;
     let markup_percent = if provider_cost > Decimal::ZERO {
         (markup_amount / provider_cost * Decimal::from(100)).round_dp(2)
@@ -355,11 +358,30 @@ pub fn breakdown(quote: &Quote, raw_telephony: Usd) -> QuoteBreakdown {
         translation,
         destination,
         stale_margin,
+        recording,
         other,
         total,
         provider_cost,
         markup_amount,
         markup_percent,
+    }
+}
+
+impl QuoteBreakdown {
+    /// The lines as every screen shows them: the dialer, the admin check and the finished
+    /// call read this one shape, so they cannot tell three stories about one price.
+    ///
+    /// Customer prices only. What a line costs us is not here, and this is stored on the call
+    /// where the customer can read it.
+    pub fn lines(&self) -> serde_json::Value {
+        serde_json::json!({
+            "translation": self.translation,
+            "destination": self.destination,
+            "stale_margin": self.stale_margin,
+            "recording": self.recording,
+            "other": self.other,
+            "total": self.total,
+        })
     }
 }
 
@@ -416,6 +438,8 @@ pub struct Rate {
     /// Older than the fresh window but inside the stale one: `cost_per_minute` already
     /// carries the safety margin, and admins are warned the deck needs re-importing.
     pub stale: bool,
+    /// The price comes from a call the carrier has already invoiced, not from the deck.
+    pub observed: bool,
 }
 
 /// How old a deck row may be before it stops pricing a call.
@@ -564,7 +588,7 @@ mod tests {
         let q = quote(&policy, cost, 5).unwrap();
         let b = breakdown(&q, d("0.0136"));
         assert_eq!(
-            b.translation + b.destination + b.stale_margin + b.other,
+            b.translation + b.destination + b.stale_margin + b.recording + b.other,
             q.price_per_minute
         );
         assert_eq!(b.total, q.price_per_minute);
@@ -572,6 +596,38 @@ mod tests {
         assert!(b.other >= Decimal::ZERO);
         assert_eq!(b.markup_amount, b.total - b.provider_cost);
         assert!(b.markup_percent > Decimal::ZERO);
+    }
+
+    /// The figures of the 2026-12-22 Premium call, which looked inconsistent and were not:
+    /// each line is a customer PRICE, so "destination" is the carrier's 0.0211 times 1.375.
+    #[test]
+    fn the_production_quote_reconciles_line_by_line() {
+        let policy = MarginPolicy::new(d("0.20"), d("0.10")).unwrap();
+        let cost = ProviderCost {
+            telephony: d("0.026375"), // 0.0211 + 25% for its age
+            translation: d("0.074"),  // two directions
+            ..Default::default()
+        };
+        let b = breakdown(&quote(&policy, cost, 10).unwrap(), d("0.0211"));
+        assert_eq!(b.total, d("0.138016"));
+        assert_eq!(b.translation.round_dp(4), d("0.1018"));
+        assert_eq!(b.destination.round_dp(4), d("0.0290"));
+        assert_eq!(b.stale_margin.round_dp(4), d("0.0073"));
+        assert_eq!(b.markup_percent, d("37.50"));
+        assert_eq!(settle_credits(b.total, 31), 8);
+
+        // With what the carrier also charges for, and a rate that needs no padding, the same
+        // call is priced within a tenth of a cent of what it was.
+        let whole = ProviderCost {
+            telephony: d("0.0211"),
+            translation: d("0.074"),
+            media_streaming: d("0.0055"),
+            recording: d("0.002"),
+            ..Default::default()
+        };
+        let b = breakdown(&quote(&policy, whole, 10).unwrap(), d("0.0211"));
+        assert_eq!(b.recording.round_dp(4), d("0.0028"));
+        assert_eq!((b.total - b.recording).round_dp(4), d("0.1383"));
     }
 
     #[test]
@@ -586,7 +642,7 @@ mod tests {
         let b = breakdown(&q, d("0.0136"));
         assert_eq!(b.stale_margin, Decimal::ZERO);
         assert_eq!(
-            b.translation + b.destination + b.stale_margin + b.other,
+            b.translation + b.destination + b.stale_margin + b.recording + b.other,
             b.total
         );
     }
@@ -902,6 +958,7 @@ mod tests {
             fetched_at: Utc::now() - Duration::hours(age_hours),
             origination: String::new(),
             stale: false,
+            observed: false,
         }
     }
 

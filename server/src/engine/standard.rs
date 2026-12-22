@@ -51,8 +51,8 @@ use crate::translator::Translator;
 use super::metadata::{EngineCapabilities, EngineMetadata};
 use super::qwen::{self, QwenEvent, QwenSink, QwenSource};
 use super::{
-    reconcile_langs, PrimaryClaim, SessionDeps, SessionOutcome, TranscriptWriter,
-    TranslationEngine, STANDARD_ID,
+    reconcile_langs, with_standing_target, PrimaryClaim, SessionDeps, SessionOutcome,
+    TranscriptWriter, TranslationEngine, STANDARD_ID,
 };
 
 /// Capacity of the speaker's bounded audio channel (mirrors the other engines).
@@ -178,6 +178,7 @@ impl TranslationEngine for StandardEngine {
         } else {
             deps.rooms.get_room_languages(&ctx.room, &ctx.speaker_id)
         };
+        targets = with_standing_target(targets, ctx.standing_target.as_deref());
         targets.retain(|l| l != &ctx.speaker_lang);
         tracing::info!(
             speaker = %ctx.speaker_id,
@@ -289,6 +290,7 @@ async fn run_session(
                 } else {
                     deps.rooms.get_room_languages(&ctx.room, &ctx.speaker_id)
                 };
+                want = with_standing_target(want, ctx.standing_target.as_deref());
                 want.retain(|l| l != &ctx.speaker_lang);
                 let active_keys: HashSet<String> = active.keys().cloned().collect();
 
@@ -399,6 +401,7 @@ fn spawn_lang_session(
         speaker_id: ctx.speaker_id.clone(),
         speaker_name: ctx.speaker_name.clone(),
         source_lang: ctx.speaker_lang.clone(),
+        standing_target: ctx.standing_target.clone(),
         session_id: ctx.session_id,
         speaker_user_id: ctx.speaker_user_id,
         listener_pays: deps.listener_pays,
@@ -655,6 +658,8 @@ struct SessionReader {
     speaker_id: String,
     speaker_name: String,
     source_lang: String,
+    /// See [`SpeakerCtx::standing_target`].
+    standing_target: Option<String>,
     session_id: Uuid,
     speaker_user_id: Option<Uuid>,
     /// Listener-pays (spec 0099): deliver this output only to the listeners who chose
@@ -850,7 +855,10 @@ impl SessionReader {
             return;
         }
         let ts = Utc::now();
-        let targets = self.rooms.get_room_languages(&self.room, &self.speaker_id);
+        let targets = with_standing_target(
+            self.rooms.get_room_languages(&self.room, &self.speaker_id),
+            self.standing_target.as_deref(),
+        );
         let glossary = self.glossary.as_ref().and_then(|g| g.cached(&self.room));
         let translator = self.translator.clone();
         let (source_lang, room) = (self.source_lang.clone(), self.room.clone());
@@ -969,6 +977,7 @@ mod tests {
             speaker_user_id: None,
             glossary: None,
             segmentation: None,
+            standing_target: None,
         }
     }
 

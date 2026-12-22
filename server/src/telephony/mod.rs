@@ -262,6 +262,8 @@ pub struct Cdr {
     pub billed_seconds: u64,
     /// What this leg cost us, total, in USD.
     pub cost: Decimal,
+    /// The per-minute price the carrier applied, when it says.
+    pub rate_per_minute: Option<Decimal>,
     /// Negotiated codec, for the quality record.
     pub codec: Option<MediaCodec>,
     /// Carrier hangup cause, already mapped.
@@ -355,6 +357,8 @@ pub enum ProviderEventKind {
     Dtmf {
         digit: char,
     },
+    /// We asked for a key and the carrier stopped waiting without getting one.
+    GatherTimedOut,
     /// An event type we do not model. Recorded (so the ledger is complete and the
     /// redelivery is absorbed) but it moves nothing. Kept as a variant rather than
     /// dropped, because silently discarding an unknown event is how you find out later
@@ -554,6 +558,9 @@ pub struct NumberOffer {
     /// What a regulator wants before this number can carry traffic, in the provider's
     /// words. `None` means nothing is required — not "we did not ask".
     pub regulatory_requirement: Option<String>,
+    /// What the line can do, in the provider's words (`voice`, `sms`, `emergency`…). Empty
+    /// when the provider did not say, which is not the same as "nothing".
+    pub features: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -608,11 +615,12 @@ impl NumberStatus {
             "pending_regulatory" | "pending-regulatory" | "pending" => Self::PendingRegulatory,
             "regulatory_review" | "regulatory-review" => Self::RegulatoryReview,
             "regulatory_rejected" | "regulatory-rejected" => Self::RegulatoryRejected,
-            "active" => Self::Active,
+            // `success` is an ORDER's word for a number that is now live.
+            "active" | "success" => Self::Active,
             "suspended" => Self::Suspended,
             "releasing" => Self::Releasing,
             "released" | "deleted" => Self::Released,
-            "failed" => Self::Failed,
+            "failed" | "failure" | "cancelled" | "canceled" => Self::Failed,
             _ => Self::Ordering,
         }
     }
@@ -1053,6 +1061,18 @@ pub trait TelephonyProvider: Send + Sync {
     /// bytes in place while telling the person they were erased.
     async fn delete_recording(&self, recording_id: &str) -> Result<(), ProviderError>;
 
+    /// The id of the recording made on `leg`, when the provider has one.
+    ///
+    /// For the call whose "recording saved" notice never arrived. `Ok(None)` is an answer —
+    /// there is no such file — and the caller will tell the customer so; anything uncertain
+    /// must be an `Err`. The default is `Err`, because a provider that cannot look must not
+    /// be read as one that looked and found nothing.
+    async fn find_recording(&self, _leg: &LegId) -> Result<Option<String>, ProviderError> {
+        Err(ProviderError::Unsupported {
+            operation: "look up a recording by leg",
+        })
+    }
+
     /// A fresh, short-lived URL to download a saved recording (spec 0111 R21, gap fixed
     /// 1.58.5). `Ok(None)` means "nothing to hand out" — the provider has no such
     /// recording (already purged by retention, or never existed) or has not produced a
@@ -1100,7 +1120,10 @@ pub trait TelephonyProvider: Send + Sync {
 
     /// Give one back. Irreversible from the customer's point of view — somebody else may
     /// hold that number an hour later — so the product asks twice before calling this.
-    async fn release_number(&self, id: &ProviderNumberId) -> Result<(), ProviderError>;
+    ///
+    /// Takes the number as well as the id: the id an ORDER returns is not always the id the
+    /// line is held under, and deleting the wrong one reads as "already gone".
+    async fn release_number(&self, id: &ProviderNumberId, e164: &str) -> Result<(), ProviderError>;
 
     /// Where the provider thinks a number is, for the reconcile sweep to compare against
     /// what we think.

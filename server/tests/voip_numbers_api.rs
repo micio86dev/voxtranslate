@@ -997,7 +997,31 @@ async fn a_forward_with_nowhere_to_forward_to_is_refused_at_configuration_time()
         .send()
         .await
         .unwrap();
-    assert_eq!(ok.status(), 204);
+    // Well formed, and still not on offer: nothing executes it. A number that already says
+    // forward keeps it and can still be saved.
+    assert_eq!(ok.status(), 409);
+    let body: Value = ok.json().await.unwrap();
+    assert_eq!(body["error"], "forward_not_supported");
+    sqlx::query(
+        "INSERT INTO voip_number_routing (number_id, org_id, no_answer_action, forward_to)
+         VALUES ($1, $2, 'forward', '+390698765432')",
+    )
+    .bind(number_id)
+    .bind(org_id)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+    let kept = http
+        .put(numbers_url(&srv, org_id, &path))
+        .bearer_auth(&jwt)
+        .json(&json!({
+            "ring_mode": "owners", "no_answer_action": "forward",
+            "forward_to": "+390698765432", "ring_seconds": 40,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(kept.status(), 204);
 }
 
 #[tokio::test]
@@ -1412,4 +1436,74 @@ async fn an_owner_can_give_a_number_back() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     assert_eq!(rows, 1, "expected exactly one audit row for the release");
+}
+
+/// What is about to be bought is said before it is, and bought as what it was shown as.
+#[tokio::test]
+async fn a_search_names_the_paperwork_and_the_type_survives_the_purchase() {
+    let srv = skip_without_db!(setup().await);
+    let http = Client::new();
+    let (owner, jwt) = user(&srv, "Owner").await;
+    let org_id = org(&srv, owner, 1_000_000).await;
+    let found: Value = http
+        .get(numbers_url(
+            &srv,
+            org_id,
+            "/search?country=IT&kind=toll_free&limit=1",
+        ))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        found["required_documents"]
+            .as_array()
+            .is_some_and(|d| !d.is_empty()),
+        "{found}"
+    );
+    let offer = &found["offers"][0];
+    assert_eq!(offer["sms"], false, "{offer}");
+    assert_eq!(offer["emergency"], true);
+
+    let r = http
+        .post(numbers_url(&srv, org_id, ""))
+        .bearer_auth(&jwt)
+        .json(&json!({
+            "e164": offer["e164"], "country": "IT", "kind": offer["kind"],
+            "purchase_key": Uuid::new_v4().to_string(),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let kind: Option<String> =
+        sqlx::query_scalar("SELECT number_kind FROM voip_numbers WHERE org_id = $1")
+            .bind(org_id)
+            .fetch_one(&srv.pool)
+            .await
+            .unwrap();
+    assert_eq!(kind.as_deref(), Some("toll_free"));
+}
+
+#[tokio::test]
+async fn a_strangers_phone_cannot_be_put_on_our_ring_list() {
+    let srv = skip_without_db!(setup().await);
+    let http = Client::new();
+    let (org_id, number_id, jwt) = ready(&srv).await;
+    let (outsider, _) = user(&srv, "Outsider").await;
+    let r = http
+        .put(numbers_url(&srv, org_id, &format!("/{number_id}/routing")))
+        .bearer_auth(&jwt)
+        .json(&json!({
+            "ring_mode": "users", "ring_user_ids": [outsider], "no_answer_action": "refuse",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["error"], "ring_target_not_in_org");
 }

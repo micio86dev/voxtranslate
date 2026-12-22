@@ -271,11 +271,18 @@ pub struct VoipConfig {
     pub media_ws_base: String,
     /// Minimum gross margin as a FRACTION (`VOIP_MIN_GROSS_MARGIN_PERCENT` / 100).
     pub min_gross_margin: f64,
+    /// The least the CARRIER LEG of a call may earn on its own, whatever the rest of the call
+    /// makes. A good margin on translation must not hide a destination sold at a loss.
+    pub min_destination_margin: f64,
     /// Whether this deployment answers calls to its numbers (`VOIP_INBOUND_ENABLED`).
     ///
     /// Off by default: inbound changes what a telephone number DOES, and a deployment
     /// should opt into that deliberately rather than discover it when one rings.
     pub inbound_enabled: bool,
+    /// What the carrier charges US per minute when somebody calls one of our numbers. Not in
+    /// the rate deck, which prices calls going out. Zero = unknown, and no number can be
+    /// switched on until it is set: a call nobody priced is a call given away.
+    pub inbound_cost_per_minute: f64,
     /// How long to ring before nobody answering becomes a decision
     /// (`VOIP_RING_SECONDS_DEFAULT`). Long enough not to clip somebody walking to their
     /// desk, short enough not to feel broken.
@@ -380,6 +387,7 @@ impl std::fmt::Debug for VoipConfig {
             .field("default_region", &self.default_region)
             .field("media_ws_base", &self.media_ws_base)
             .field("min_gross_margin", &self.min_gross_margin)
+            .field("min_destination_margin", &self.min_destination_margin)
             .field("cost_safety_buffer", &self.cost_safety_buffer)
             .field("max_destination_rate", &self.max_destination_rate)
             .field(
@@ -477,8 +485,11 @@ impl VoipConfig {
                 .trim_end_matches('/')
                 .to_string(),
             min_gross_margin: parse_or("VOIP_MIN_GROSS_MARGIN_PERCENT", 20.0f64) / 100.0,
+            min_destination_margin: parse_or("VOIP_MIN_DESTINATION_MARGIN_PERCENT", 20.0f64)
+                / 100.0,
             cost_safety_buffer: parse_or("VOIP_COST_SAFETY_BUFFER_PERCENT", 10.0f64) / 100.0,
             inbound_enabled: env_flag("VOIP_INBOUND_ENABLED"),
+            inbound_cost_per_minute: parse_or("VOIP_INBOUND_COST_PER_MINUTE", 0.0f64),
             ring_seconds_default: parse_or("VOIP_RING_SECONDS_DEFAULT", 25i32),
             number_markup: parse_or("VOIP_NUMBER_MARKUP_PERCENT", 20.0f64) / 100.0,
             number_grace_days: parse_or("VOIP_NUMBER_GRACE_DAYS", 7i64),
@@ -534,6 +545,7 @@ impl VoipConfig {
             default_region: "Frankfurt, Germany".into(),
             media_ws_base: "wss://media.test".into(),
             min_gross_margin: 0.20,
+            min_destination_margin: 0.20,
             cost_safety_buffer: 0.10,
             // The production default, so a test asserting a number's price is asserting
             // the policy customers get rather than a fixture invented for the test.
@@ -541,6 +553,7 @@ impl VoipConfig {
             // refused every call would make every one of those tests pass for the wrong
             // reason.
             inbound_enabled: true,
+            inbound_cost_per_minute: 0.004,
             ring_seconds_default: 25,
             number_markup: 0.20,
             number_grace_days: 7,

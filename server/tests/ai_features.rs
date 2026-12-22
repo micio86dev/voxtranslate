@@ -117,6 +117,8 @@ struct Server {
     addr: SocketAddr,
     pool: Pool,
     groq: MockGroq,
+    /// What the server runs on, so a test can drive a background sweep itself.
+    state: AppState,
 }
 
 async fn setup() -> Option<Server> {
@@ -134,13 +136,19 @@ async fn setup() -> Option<Server> {
     state.transcripts = Some(TranscriptService::new(pool.clone()));
     state.pool = Some(pool.clone());
     state.verifier = Arc::new(FakeVerifier);
+    let state_for_tests = state.clone();
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok()?;
     let addr = listener.local_addr().ok()?;
     tokio::spawn(async move {
         let _ = axum::serve(listener, app(state)).await;
     });
-    Some(Server { addr, pool, groq })
+    Some(Server {
+        addr,
+        pool,
+        groq,
+        state: state_for_tests,
+    })
 }
 
 fn base(srv: &Server) -> String {
@@ -540,6 +548,107 @@ async fn sentiment_is_produced_over_the_transcript() {
         .await
         .unwrap();
     assert_eq!(latest.status(), 200);
+}
+
+// ---------------------------------------------------------------------------
+// Phone calls: the sweep that runs both halves by itself
+// ---------------------------------------------------------------------------
+
+/// The whole path a customer sees: a finished phone call that asked for both halves ends with
+/// both of them STORED and readable. The summary half never did: the sweep asked for a format
+/// the table refuses, so every phone summary was generated, charged, and lost at the insert.
+#[tokio::test]
+async fn a_finished_phone_call_ends_with_a_stored_summary_and_sentiment_charged_once() {
+    let srv = skip_without_db!();
+    let http = Client::new();
+    let (uid, jwt) = login(&srv, "Tess", 500).await;
+    let session = seeded_session(&srv, uid, "Tess").await;
+    let org: Uuid = sqlx::query_scalar(
+        "INSERT INTO organizations (name, slug, owner_id) VALUES ('P', $1, $2) RETURNING id",
+    )
+    .bind(format!("p-{}", Uuid::new_v4().simple()))
+    .bind(uid)
+    .fetch_one(&srv.pool)
+    .await
+    .unwrap();
+    let call: Uuid = sqlx::query_scalar(
+        "INSERT INTO voip_calls
+            (session_id, org_id, user_id, provider, direction, recipient_e164,
+             recipient_pseudonym, recipient_country, source_language, target_language,
+             engine_id, status, transcription_status, ended_at,
+             ai_analysis_requested, ai_summary_requested, ai_sentiment_requested)
+         VALUES ($1, $2, $3, 'mock', 'outbound', '+393201234567', 'p', 'IT', 'es', 'it',
+                 'standard', 'completed', 'ready', now(), TRUE, TRUE, TRUE)
+         RETURNING id",
+    )
+    .bind(session)
+    .bind(org)
+    .bind(uid)
+    .fetch_one(&srv.pool)
+    .await
+    .unwrap();
+
+    use voxtranslate_server::voip::analysis;
+    // The database is shared: other calls may be due too, so only this one is judged.
+    analysis::enqueue_ai_analysis(&srv.state, 100)
+        .await
+        .unwrap();
+    let mut states: Vec<(String, String, Option<String>)> = Vec::new();
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        analysis::settle_ai_tasks(&srv.pool, 100).await.unwrap();
+        states = sqlx::query_as(
+            "SELECT feature, status, error FROM voip_ai_tasks WHERE call_id = $1 ORDER BY feature",
+        )
+        .bind(call)
+        .fetch_all(&srv.pool)
+        .await
+        .unwrap();
+        if states.iter().all(|(_, s, _)| s == "ready" || s == "failed") {
+            break;
+        }
+    }
+    assert_eq!(
+        states,
+        vec![
+            ("report".to_string(), "ready".to_string(), None),
+            ("sentiment".to_string(), "ready".to_string(), None)
+        ]
+    );
+    let report: Value = http
+        .get(format!("{}/api/sessions/{session}/report", base(&srv)))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        report["markdown"]
+            .as_str()
+            .is_some_and(|m| m.contains("Summary")),
+        "{report}"
+    );
+
+    // Later sweeps leave it alone: one run and one charge per half, however often they pass.
+    for _ in 0..3 {
+        analysis::settle_ai_tasks(&srv.pool, 100).await.unwrap();
+        analysis::enqueue_ai_analysis(&srv.state, 100)
+            .await
+            .unwrap();
+    }
+    let (attempts, charges): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT sum(attempts) FROM voip_ai_tasks WHERE call_id = $1),
+                (SELECT count(*) FROM credit_transactions
+                  WHERE session_id = $2 AND feature IN ('ai_report', 'ai_sentiment'))",
+    )
+    .bind(call)
+    .bind(session)
+    .fetch_one(&srv.pool)
+    .await
+    .unwrap();
+    assert_eq!((attempts, charges), (2, 2));
 }
 
 // ---------------------------------------------------------------------------

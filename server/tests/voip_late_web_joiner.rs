@@ -103,6 +103,7 @@ async fn late_web_joiner_gets_translated(listener_pays: bool) {
         speaker_user_id: None,
         glossary: None,
         segmentation: None,
+        standing_target: None,
     };
 
     let outcome = engine
@@ -167,4 +168,49 @@ async fn late_web_joiner_gets_translated_under_listener_pays() {
 #[tokio::test]
 async fn late_web_joiner_gets_translated_under_speaker_pays() {
     late_web_joiner_gets_translated(false).await;
+}
+
+/// The 2026-12-22 production call: Premium, consent given, the recipient spoke, and the
+/// transcript was empty — because no operator browser was in the room, so the phone had no
+/// language to be translated into and its audio was dropped.
+#[tokio::test]
+async fn a_phone_alone_in_the_room_is_still_translated_for_the_operator() {
+    let mock = RealtimeMock::start(Dialect::Qwen).await;
+    let rooms = Arc::new(RoomManager::new());
+    let room = format!("ph-{}", Uuid::new_v4().simple());
+    let phone = create_phone_peer(&rooms, &room, STANDARD_ID, "it").expect("joined");
+    let engine = StandardEngine::new(&cfg(&mock));
+    let ctx = SpeakerCtx {
+        room: room.clone(),
+        speaker_id: phone.peer_id.clone(),
+        speaker_name: "Phone".into(),
+        speaker_lang: "it".into(),
+        session_id: phone.session_id,
+        speaker_user_id: None,
+        glossary: None,
+        segmentation: None,
+        standing_target: Some("es".into()),
+    };
+    let SessionOutcome::Started(audio_tx) =
+        engine.start_session(ctx, deps(rooms.clone(), false)).await
+    else {
+        panic!("Standard always starts");
+    };
+    let feeder = tokio::spawn(async move {
+        while audio_tx.send(vec![0u8; 960]).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+
+    // Past two reconcile ticks: a target added only at start would be dropped by the first.
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+    let opened = mock.connections();
+    assert!(opened >= 1, "the recipient's words had nowhere to go");
+
+    // The operator joins in that same language: already served, so nothing new is opened
+    // and nothing is billed twice.
+    join_web_peer(&rooms, &room, "web-1", "es", STANDARD_ID);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(mock.connections(), opened);
+    feeder.abort();
 }

@@ -30,7 +30,7 @@ Mode 1 — a VoxTranslate user in the browser calls a telephone number.
 | 6 | Translated text → speech (TTS) | depends on tier — see §3 | **outside the EU on every tier** | §3 |
 | 7 | Translated audio → recipient | VoxTranslate → **Telnyx** | EU → EU | bidirectional RTP on the same leg |
 | 8 | Transcript rows, call metadata, credits | VoxTranslate | EU — Supabase `eu-west-1`, Ireland | `docs/gdpr-readiness-2026-09.md` §1 |
-| 9 | Recording object (if enabled) | Telnyx, then VoxTranslate storage | EU | Telnyx EU storage; Supabase Ireland |
+| 9 | Recording object (if enabled) | Telnyx only; we keep its id and mint a link valid about 10 minutes per play | EU | Telnyx EU storage |
 | 10 | AI summary / sentiment (if enabled) | **Groq** | **United States** | `server/src/ai/` |
 | 11 | Logs and metrics | Better Stack | EU ingest endpoint — **unverified**, see §6 | `docs/gdpr-readiness-2026-09.md` §5 |
 
@@ -43,7 +43,6 @@ Verified against the code, not against a vendor page.
 | Tier | Engine id | STT + translation + TTS | Region | Evidence |
 |---|---|---|---|---|
 | Standard (default and capacity fallback) | `standard` | Alibaba Model Studio, Qwen realtime | **Singapore** | `engine/qwen.rs` → `dashscope-intl.aliyuncs.com` |
-| Enhanced (meetings only — never on a phone call) | `cartesia` | Cartesia Ink / Sonic, **browser-direct** | **United States** | `engine/cartesia.rs`, `api.cartesia.ai` |
 | Pro | `premium` *(historical id)* | OpenAI Realtime | **United States** | `engine/openai.rs` |
 | Premium | `gemini_live_translate` | Google Gemini Live | **United States / global** | `engine/gemini.rs` |
 | **Every tier** | — | Groq, for subtitle / chat / transcript **text** | **United States** | `groq.rs:8` |
@@ -101,7 +100,6 @@ Only Telnyx is new. Everything else was already a subprocessor for meetings.
 | Groq | Text translation on every tier; AI summaries | Transcript text, chat text | United States | Third-country transfer — SCCs to be confirmed |
 | OpenAI | Pro tier | Call audio, transcript text | United States | Third-country transfer — SCCs to be confirmed |
 | Google (Gemini) | Premium tier | Call audio, transcript text | United States | Third-country transfer — SCCs to be confirmed |
-| Cartesia | Enhanced tier (browser-direct, meetings only; a phone leg never reaches it) | Meeting audio | United States | Third-country transfer — SCCs to be confirmed |
 | Deepgram | Batch transcription of recordings | Recording audio | United States | Third-country transfer — SCCs to be confirmed |
 | Supabase | Database and object storage | Call metadata, transcripts, recordings | EU — Ireland | Intra-EU |
 | Railway / GCP | Control plane | Call metadata in transit | EU — Netherlands | Intra-EU |

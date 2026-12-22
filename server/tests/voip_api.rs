@@ -2192,6 +2192,7 @@ async fn the_quote_breakdown_adds_up_to_the_per_minute_price() {
     let sum = dec(&b["translation"])
         + dec(&b["destination"])
         + dec(&b["stale_margin"])
+        + dec(&b["recording"])
         + dec(&b["other"]);
     assert_eq!(
         sum,
@@ -2249,12 +2250,82 @@ async fn diagnostics_show_the_raw_rate_the_markup_and_the_exact_caller_id() {
     let sum = dec(&b["translation"])
         + dec(&b["destination"])
         + dec(&b["stale_margin"])
+        + dec(&b["recording"])
         + dec(&b["other"]);
     assert_eq!(sum, dec(&d["quote"]["price_per_minute"]));
 }
 
 #[tokio::test]
-async fn an_enhanced_default_is_migrated_to_standard_with_a_notice_until_dismissed() {
+async fn the_dialer_the_check_and_the_finished_call_tell_one_story_about_the_price() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing(&srv, org, &jwt, 5).await;
+    let voip = dial_url(&srv, org).trim_end_matches("/calls").to_string();
+    let to = "+393201234567";
+    let get = |url: String| {
+        let jwt = jwt.clone();
+        async move {
+            let v: Value = client()
+                .get(url)
+                .query(&[("to", to), ("engine_id", "standard")])
+                .bearer_auth(&jwt)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            v
+        }
+    };
+    let body = json!({"destination": to, "engine_id": "standard",
+                      "source_language": "es", "target_language": "it"});
+    let post = |url: String| {
+        let (jwt, body) = (jwt.clone(), body.clone());
+        async move {
+            let v: Value = client()
+                .post(url)
+                .bearer_auth(&jwt)
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            v
+        }
+    };
+    let quoted = post(format!("{voip}/quote")).await;
+    let checked = get(format!("{voip}/diagnostics")).await;
+    let placed = post(format!("{voip}/calls")).await;
+    let detail = get(format!(
+        "{voip}/calls/{}",
+        placed["call_id"].as_str().unwrap()
+    ))
+    .await;
+    assert!(quoted["breakdown"].is_object(), "{quoted}");
+    assert_eq!(quoted["breakdown"], checked["quote"]["breakdown"]);
+    assert_eq!(quoted["breakdown"], detail["quote_snapshot"]["breakdown"]);
+    assert_eq!(
+        dec(&quoted["price_per_minute"]),
+        dec(&detail["quoted_price_per_min"])
+    );
+    assert_eq!(
+        quoted["reserve_credits"],
+        checked["quote"]["reserve_credits"]
+    );
+    assert_eq!(quoted["reserve_credits"], detail["reserved_credits"]);
+}
+
+/// Re-running migration 075 rewrites EVERY organisation's stored Enhanced default, so it must
+/// not overlap a test that has just written one on purpose.
+static ENGINE_DEFAULT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[tokio::test]
+async fn an_enhanced_default_is_migrated_to_standard_and_cannot_come_back() {
+    let _serial = ENGINE_DEFAULT_LOCK.lock().await;
     let srv = srv!();
     let (owner, jwt) = user(&srv).await;
     let org = make_org(&srv, owner, "owner").await;
@@ -2293,28 +2364,10 @@ async fn an_enhanced_default_is_migrated_to_standard_with_a_notice_until_dismiss
         s["default_engine_id"], "standard",
         "never a pricier tier: {s}"
     );
-    assert_eq!(s["default_engine_notice"]["from"], "cartesia", "{s}");
-    assert_eq!(s["default_engine_notice"]["to"], "standard", "{s}");
-
-    // Dismissing is an admin action, and it clears the notice for good.
-    let dismiss = client()
-        .delete(format!("{settings}/engine-notice"))
-        .bearer_auth(&jwt)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(dismiss.status(), 204);
-    let s2: Value = client()
-        .get(&settings)
-        .bearer_auth(&jwt)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(s2["default_engine_notice"].is_null(), "{s2}");
-    assert_eq!(s2["default_engine_id"], "standard");
+    assert!(
+        s.get("default_engine_notice").is_none(),
+        "the tier is not a thing a phone customer is told about: {s}"
+    );
 
     // And Enhanced can no longer be chosen again.
     let put = client()
@@ -2498,11 +2551,160 @@ async fn analytics_agree_with_each_other_and_with_the_ledger() {
     assert_eq!(phone["numbers_credits_spent"], 20);
     assert_eq!(phone["telephony_credits_spent"], 26, "the two parts add up");
 
-    // The general dashboard no longer reads "0 calls" for a workspace that phones, and
-    // its by-type spend nets the release into the hold.
-    let general: Value = client()
+    // The overview counts the same calls, in every one of its figures — not a phone number
+    // beside an empty chart.
+    let project: Uuid = sqlx::query_scalar(
+        "INSERT INTO projects (org_id, name, created_by) VALUES ($1, 'SiS', $2) RETURNING id",
+    )
+    .bind(org)
+    .bind(owner)
+    .fetch_one(&srv.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE voip_calls SET project_id = $2, transcription_status = 'ready',
+                recording_status = 'saved', provider_recording_id = 'r-' || id WHERE org_id = $1",
+    )
+    .bind(org)
+    .bind(project)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+    // And a meeting, which adds to the same totals.
+    sqlx::query(
+        "INSERT INTO call_sessions (id, room, org_id, kind, started_at, ended_at)
+         VALUES ($1, 'm', $2, 'call', now() - interval '10 minutes', now())",
+    )
+    .bind(Uuid::new_v4())
+    .bind(org)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+    let overview = || async {
+        let v: Value = client()
+            .get(format!(
+                "{}/api/business/organizations/{org}/analytics?days=365",
+                base(&srv)
+            ))
+            .bearer_auth(&jwt)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        v
+    };
+    let a = overview().await;
+    let n = |v: &Value| v.as_i64().unwrap_or_else(|| panic!("{v} in {a}"));
+    assert_eq!(n(&a["phone"]["calls"]), 2);
+    assert_eq!(a["phone"]["seconds"], phone["totals"]["seconds"]);
+    assert_eq!(
+        n(&a["kpis"]["calls"]),
+        n(&a["phone"]["calls"]) + n(&a["meetings"]["calls"])
+    );
+    assert_eq!(
+        n(&a["kpis"]["minutes"]),
+        12,
+        "2 on the phone, 10 in the meeting"
+    );
+    assert_eq!(n(&a["kpis"]["transcripts"]), 2);
+    assert_eq!(n(&a["kpis"]["recordings"]), 2);
+    let days: i64 = a["calls_by_day"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| n(&d["calls"]))
+        .sum();
+    assert_eq!(days, 3, "the chart adds up to the total");
+    assert_eq!(a["top_projects"][0]["name"], "SiS");
+    assert_eq!(n(&a["top_projects"][0]["calls"]), 2);
+    let hold = a["credits_by_type"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["type"] == "voip_hold")
+        .expect("hold row");
+    assert_eq!(hold["spent"], 6);
+
+    // A test call leaves both pages, says so on both, and stays on the bill.
+    let call: Uuid = sqlx::query_scalar("SELECT id FROM voip_calls WHERE org_id = $1 LIMIT 1")
+        .bind(org)
+        .fetch_one(&srv.pool)
+        .await
+        .unwrap();
+    let mark = client()
+        .put(format!("{}/{call}/test", dial_url(&srv, org)))
+        .bearer_auth(&jwt)
+        .json(&json!({"is_test": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mark.status(), StatusCode::OK);
+    let b = overview().await;
+    assert_eq!(b["phone"]["calls"], 1);
+    assert_eq!(b["test_calls_excluded"], 1);
+    assert_eq!(b["kpis"]["credits_spent"], a["kpis"]["credits_spent"]);
+    let p: Value = client()
         .get(format!(
-            "{}/api/business/organizations/{org}/analytics?days=365",
+            "{}/analytics?days=365",
+            dial_url(&srv, org).trim_end_matches("/calls")
+        ))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(p["totals"]["calls"], 1);
+    assert_eq!(p["test_calls_excluded"], 1);
+    // Not a colleague's to decide.
+    let (member, member_jwt) = user(&srv).await;
+    add_member(&srv, org, member, "member").await;
+    let refused = client()
+        .put(format!("{}/{call}/test", dial_url(&srv, org)))
+        .bearer_auth(&member_jwt)
+        .json(&json!({"is_test": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_members_phone_spend_is_what_was_used_not_what_was_reserved() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    let call = make_call(&srv, org, owner).await;
+    sqlx::query("UPDATE voip_calls SET duration_seconds = 31 WHERE id = $1")
+        .bind(call)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    // The 2026-12-22 call: 139 held by the caller, 131 handed back by the system.
+    for (kind, amount, actor) in [
+        ("voip_hold", -139, Some(owner)),
+        ("voip_hold_release", 131, None),
+    ] {
+        sqlx::query(
+            "INSERT INTO organization_credits_transactions
+                (org_id, amount, type, description, session_id, actor_id)
+             SELECT $1, $2, $3, 't', session_id, $4 FROM voip_calls WHERE id = $5",
+        )
+        .bind(org)
+        .bind(amount)
+        .bind(kind)
+        .bind(actor)
+        .bind(call)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    }
+    let m: Value = client()
+        .get(format!(
+            "{}/api/business/organizations/{org}/members/{owner}/analytics",
             base(&srv)
         ))
         .bearer_auth(&jwt)
@@ -2512,15 +2714,9 @@ async fn analytics_agree_with_each_other_and_with_the_ledger() {
         .json()
         .await
         .unwrap();
-    assert_eq!(general["phone"]["calls"], 2);
-    assert_eq!(general["phone"]["seconds"], 120);
-    let hold = general["credits_by_type"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["type"] == "voip_hold")
-        .expect("hold row");
-    assert_eq!(hold["spent"], 6);
+    assert_eq!(m["credits_spent"], 8, "{m}");
+    assert_eq!(m["phone"]["calls"], 1);
+    assert_eq!(m["calls"], 1);
 }
 
 #[tokio::test]
@@ -2809,6 +3005,7 @@ async fn quoting_a_client_direct_engine_is_refused_like_dialling_it() {
 
 #[tokio::test]
 async fn an_org_default_tier_a_phone_cannot_run_is_set_aside_and_reported() {
+    let _serial = ENGINE_DEFAULT_LOCK.lock().await;
     let Some(srv) = setup_with_cartesia().await else {
         eprintln!("skipping — no DATABASE_URL");
         return;
@@ -3256,6 +3453,100 @@ async fn the_audio_path_opens_once_the_gate_is_answered() {
         provider.is_streaming(&leg),
         "consent was granted and the call still has no audio path"
     );
+}
+
+#[tokio::test]
+async fn the_answer_to_the_consent_question_is_kept_with_its_time_and_our_speed() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing_with_capture(&srv, org, &jwt).await;
+    type Evidence = (
+        String,
+        Option<String>,
+        Option<chrono::DateTime<chrono::Utc>>,
+        Option<i32>,
+        Option<i32>,
+    );
+    let evidence = |call: Uuid| {
+        let pool = srv.pool.clone();
+        async move {
+            let e: Evidence = sqlx::query_as(
+                "SELECT consent_status, consent_method, consent_key_pressed_at,
+                        consent_stop_ms, consent_key_delay_ms FROM voip_calls WHERE id = $1",
+            )
+            .bind(call)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            e
+        }
+    };
+
+    // The accepted key, then the same person pressing more keys: the first answer stands.
+    let (call, leg) = dial_and_answer(&srv, org, &jwt, "it").await;
+    post_event(&srv, call, &leg, "dtmf", Some('1')).await;
+    let first = evidence(call).await;
+    assert_eq!(
+        (first.0.as_str(), first.1.as_deref()),
+        ("granted", Some("dtmf"))
+    );
+    assert!(first.2.is_some(), "the carrier's own time for the keypress");
+    assert!(
+        first.3.is_some_and(|ms| (0..250).contains(&ms)),
+        "{first:?}"
+    );
+    assert!(first.4.is_some_and(|ms| ms >= 0));
+    post_event(&srv, call, &leg, "dtmf", Some('2')).await;
+    post_event(&srv, call, &leg, "gather_timed_out", None).await;
+    assert_eq!(evidence(call).await, first, "settled once");
+    end_quietly(&srv, call).await;
+
+    // Any other key is a no, and it is a no with the same evidence.
+    let (call, leg) = dial_and_answer(&srv, org, &jwt, "it").await;
+    post_event(&srv, call, &leg, "dtmf", Some('7')).await;
+    let other = evidence(call).await;
+    assert_eq!(
+        (other.0.as_str(), other.1.as_deref()),
+        ("denied", Some("dtmf"))
+    );
+    assert!(other.2.is_some());
+    end_quietly(&srv, call).await;
+
+    // Nobody pressed anything: settled the moment the carrier says so, not a minute later by
+    // our own sweep — and the conversation goes on, uncaptured but translated.
+    let (call, leg) = dial_and_answer(&srv, org, &jwt, "it").await;
+    post_event(&srv, call, &leg, "gather_timed_out", None).await;
+    let none = evidence(call).await;
+    assert_eq!(
+        (none.0.as_str(), none.1.as_deref()),
+        ("timeout", Some("timeout"))
+    );
+    assert!(none.2.is_none(), "no key, so no time for one");
+    assert_eq!(
+        call_field(&srv, call, "transcription_reason")
+            .await
+            .as_deref(),
+        Some("consent_timeout")
+    );
+    assert!(
+        srv.provider
+            .as_ref()
+            .unwrap()
+            .commands()
+            .iter()
+            .any(|c| matches!(c, MockCommand::StartMedia(l, _) if *l == leg)),
+        "they are still on the line and still paying for the translation"
+    );
+}
+
+/// Free the caller's concurrency slot without exercising anything.
+async fn end_quietly(srv: &Server, call: Uuid) {
+    sqlx::query("UPDATE voip_calls SET status = 'completed', ended_at = now() WHERE id = $1")
+        .bind(call)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -3750,7 +4041,7 @@ async fn an_analysis_the_caller_asked_for_is_queued_once_and_only_once() {
     ));
 
     // Not finished, and no transcript: nothing may be queued yet.
-    voxtranslate_server::voip::webhook::enqueue_ai_analysis(&state, 50)
+    voxtranslate_server::voip::analysis::enqueue_ai_analysis(&state, 50)
         .await
         .unwrap();
     let stamp: Option<chrono::DateTime<chrono::Utc>> =
@@ -3785,7 +4076,7 @@ async fn an_analysis_the_caller_asked_for_is_queued_once_and_only_once() {
     .await
     .unwrap();
 
-    voxtranslate_server::voip::webhook::enqueue_ai_analysis(&state, 50)
+    voxtranslate_server::voip::analysis::enqueue_ai_analysis(&state, 50)
         .await
         .unwrap();
 
@@ -3798,7 +4089,7 @@ async fn an_analysis_the_caller_asked_for_is_queued_once_and_only_once() {
     let first = stamp.expect("a finished call with a transcript must be queued");
 
     // The sweep runs every minute for ever. A second pass must find nothing to do.
-    voxtranslate_server::voip::webhook::enqueue_ai_analysis(&state, 50)
+    voxtranslate_server::voip::analysis::enqueue_ai_analysis(&state, 50)
         .await
         .unwrap();
     let stamp: Option<chrono::DateTime<chrono::Utc>> =
@@ -3849,6 +4140,834 @@ async fn a_call_nobody_asked_to_analyse_is_left_alone() {
         .await
         .unwrap();
     assert_eq!(body["ai_analysis_requested"], serde_json::json!(false));
+}
+
+// ---- the operator's side of the call --------------------------------------
+
+/// Join a room as a browser does and return the first thing the server says, with the socket.
+async fn join_ws(
+    srv: &Server,
+    room: &str,
+    jwt: Option<&str>,
+) -> (
+    Value,
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+) {
+    use futures::StreamExt;
+    let token = jwt.map(|t| format!("&token={t}")).unwrap_or_default();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{}/ws?room={room}&lang=es&id=op-1&engine=standard{token}",
+        srv.addr
+    ))
+    .await
+    .expect("connect");
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), ws.next()).await {
+            Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t)))) => {
+                return (serde_json::from_str(t.as_str()).unwrap(), ws)
+            }
+            Ok(Some(Ok(_))) => continue,
+            other => panic!("no frame: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_the_calling_organisation_enters_a_phone_room_and_the_call_is_what_pays() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await; // personal balance: zero
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing(&srv, org, &jwt, 5).await;
+    let placed: Value = client()
+        .post(dial_url(&srv, org))
+        .bearer_auth(&jwt)
+        .json(
+            &json!({"destination": "+393201234567", "source_language": "es",
+                      "target_language": "it"}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let room = placed["room"].as_str().unwrap().to_string();
+    let call = Uuid::parse_str(placed["call_id"].as_str().unwrap()).unwrap();
+
+    // Knowing the room's name is not enough, signed in or not.
+    let (stranger, stranger_jwt) = user(&srv).await;
+    make_org(&srv, stranger, "owner").await;
+    for who in [None, Some(stranger_jwt.as_str())] {
+        let (first, _ws) = join_ws(&srv, &room, who).await;
+        assert_eq!(first["code"], "not_a_member", "{first}");
+    }
+
+    // The operator gets in with an empty personal wallet: the organisation is paying.
+    let (first, ws) = join_ws(&srv, &room, Some(&jwt)).await;
+    assert_eq!(first["type"], "room_joined", "{first}");
+    assert_eq!(
+        first["peers"].as_array().unwrap().len(),
+        1,
+        "the telephone: {first}"
+    );
+    let personal: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM usage_sessions WHERE user_id = $1")
+            .bind(owner)
+            .fetch_one(&srv.pool)
+            .await
+            .unwrap();
+    assert_eq!(personal, 0, "no personal meter is opened for a phone call");
+    // Over is over, for whoever is still inside and for whoever still has the name.
+    let mut ws = ws;
+    sqlx::query("UPDATE voip_calls SET status = 'completed', ended_at = now() WHERE id = $1")
+        .bind(call)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    let (first, _ws) = join_ws(&srv, &room, Some(&jwt)).await;
+    assert_eq!(first["code"], "call_ended", "{first}");
+    {
+        use futures::StreamExt;
+        let mut told = false;
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            while let Some(Ok(m)) = ws.next().await {
+                told |= m.to_text().is_ok_and(|t| t.contains("phone_call_ended"));
+            }
+        })
+        .await;
+        assert!(
+            closed.is_ok(),
+            "the room outlived the call that paid for it"
+        );
+        assert!(told, "and said why");
+    }
+
+    // A room that merely looks like one is an ordinary room.
+    let (first, _ws) = join_ws(&srv, &format!("ph-{}", Uuid::new_v4().simple()), None).await;
+    assert_eq!(first["type"], "room_joined", "{first}");
+}
+
+// ---- the carrier's own price ----------------------------------------------
+
+#[tokio::test]
+async fn a_reconciled_call_teaches_the_next_quote_its_price_and_drops_the_stale_margin() {
+    // Production's windows: fresh for 30 days, used with a margin up to 180.
+    let mut voip = VoipConfig::test_default();
+    voip.rate_max_age_secs = 30 * 86_400;
+    voip.rate_stale_max_age_secs = 180 * 86_400;
+    let Some(srv) = setup_with_voip(Some(voip)).await else {
+        eprintln!("skipping — no DATABASE_URL");
+        return;
+    };
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing(&srv, org, &jwt, 5).await;
+    // A prefix of its own, on a deck row 99 days old: used, with the 25% safety margin.
+    let sub = format!("{:04}", rand_suffix() % 10_000);
+    let prefix = format!("39345{sub}");
+    let to = format!("+{prefix}123");
+    sqlx::query(
+        "INSERT INTO voip_rates (provider, prefix, description, cost_per_minute, fetched_at)
+         VALUES ('mock', $1, 'IT test', 0.0211, now() - interval '99 days')
+         ON CONFLICT (provider, prefix, origination) DO UPDATE
+            SET cost_per_minute = 0.0211, fetched_at = now() - interval '99 days'",
+    )
+    .bind(&prefix)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+    let quote = || async {
+        let r: Value = client()
+            .post(format!(
+                "{}/api/business/organizations/{org}/voip/quote",
+                base(&srv)
+            ))
+            .bearer_auth(&jwt)
+            .json(&json!({"destination": to}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        r
+    };
+    let before = quote().await;
+    assert_eq!(before["rate_stale"], true, "{before}");
+
+    let res = client()
+        .post(dial_url(&srv, org))
+        .bearer_auth(&jwt)
+        .json(&json!({"destination": to, "source_language": "es", "target_language": "it"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let call = Uuid::parse_str(
+        res.json::<Value>().await.unwrap()["call_id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let leg: String = sqlx::query_scalar(
+        "UPDATE voip_calls SET status = 'completed', ended_at = now(), duration_seconds = 31,
+                customer_charge_usd = 0.08 WHERE id = $1 RETURNING provider_leg_ids[1]",
+    )
+    .bind(call)
+    .fetch_one(&srv.pool)
+    .await
+    .unwrap();
+    let leg = LegId::new(leg);
+    let provider = srv.provider.clone().unwrap();
+    let d = |s: &str| Decimal::from_str_exact(s).unwrap();
+    provider.set_cdr(
+        &leg,
+        voxtranslate_server::telephony::Cdr {
+            leg_id: leg.clone(),
+            billed_seconds: 31,
+            cost: d("0.0103"),
+            rate_per_minute: Some(d("0.02")),
+            codec: None,
+            hangup_cause: None,
+        },
+    );
+    voxtranslate_server::voip::cost::reconcile_costs(
+        &srv.pool,
+        provider.as_ref(),
+        &srv.state.config,
+        200,
+    )
+    .await
+    .unwrap();
+
+    let (status, carrier, total, billed): (String, Decimal, Decimal, i32) = sqlx::query_as(
+        "SELECT provider_cost_status, actual_provider_cost_usd, provider_cost_total_usd, billed_sec
+           FROM voip_calls WHERE id = $1",
+    )
+    .bind(call)
+    .fetch_one(&srv.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (status.as_str(), carrier, billed),
+        ("reconciled", d("0.0103"), 31)
+    );
+    assert!(total > carrier, "translation is part of what the call cost");
+
+    // The next quote stands on what the carrier charged this morning, not on September.
+    let after = quote().await;
+    assert_eq!(after["rate_stale"], false, "{after}");
+    let price = |q: &Value| d(q["price_per_minute"].as_str().unwrap());
+    assert!(price(&after) < price(&before), "{before} -> {after}");
+    // And none of it is shown to the customer.
+    let detail: Value = client()
+        .get(format!("{}/{call}", dial_url(&srv, org)))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail["cost_status"], "final");
+    for k in [
+        "provider_cost_quote",
+        "provider_cost_total_usd",
+        "destination_margin",
+        "provider_rate_per_min",
+    ] {
+        assert!(detail.get(k).is_none(), "{k} must stay server-side");
+    }
+}
+
+#[tokio::test]
+async fn being_called_never_sets_the_price_of_calling_and_an_old_verdict_is_revisited() {
+    let srv = srv!();
+    let (owner, _) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    let provider = srv.provider.clone().unwrap();
+    let d = |s: &str| Decimal::from_str_exact(s).unwrap();
+    let prefix = format!("39346{:04}", rand_suffix() % 10_000);
+    sqlx::query(
+        "INSERT INTO voip_rates (provider, prefix, description, cost_per_minute, fetched_at)
+         VALUES ('mock', $1, 'IT test', 0.004, now() - interval '2 days')
+         ON CONFLICT (provider, prefix, origination) DO NOTHING",
+    )
+    .bind(&prefix)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+    for direction in ["inbound", "outbound"] {
+        let call = make_call(&srv, org, owner).await;
+        let leg = LegId::new(format!("leg-{call}"));
+        // As an older server left it, after the migration had already cleared it.
+        sqlx::query(
+            "UPDATE voip_calls SET direction = $2, recipient_e164 = $3, ended_at = now(),
+                    duration_seconds = 60, customer_charge_usd = 1, provider_leg_ids = ARRAY[$4],
+                    provider_cost_status = 'unavailable',
+                    provider_cost_reason = 'provider_cost_not_exposed'
+              WHERE id = $1",
+        )
+        .bind(call)
+        .bind(direction)
+        .bind(format!("+{prefix}123"))
+        .bind(leg.as_str())
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+        provider.set_cdr(
+            &leg,
+            voxtranslate_server::telephony::Cdr {
+                leg_id: leg.clone(),
+                billed_seconds: 60,
+                cost: d("0.0035"),
+                rate_per_minute: Some(d("0.0035")),
+                codec: None,
+                hangup_cause: None,
+            },
+        );
+        voxtranslate_server::voip::cost::reconcile_costs(
+            &srv.pool,
+            provider.as_ref(),
+            &srv.state.config,
+            20,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            call_field(&srv, call, "provider_cost_status")
+                .await
+                .as_deref(),
+            Some("reconciled"),
+            "{direction}"
+        );
+        let learned: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM voip_rate_observations WHERE prefix = $1")
+                .bind(&prefix)
+                .fetch_one(&srv.pool)
+                .await
+                .unwrap();
+        assert_eq!(learned, i64::from(direction == "outbound"), "{direction}");
+    }
+}
+
+// ---- recording: honest before the call, complete after it -----------------
+
+async fn dial_recorded(srv: &Server, org: Uuid, jwt: &str) -> (StatusCode, Value) {
+    let res = client()
+        .post(format!(
+            "{}/api/business/organizations/{org}/voip/calls",
+            base(srv)
+        ))
+        .bearer_auth(jwt)
+        .json(&json!({
+            "destination": "+393201234567", "source_language": "es", "target_language": "it",
+            "record": true, "transcribe": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = res.status();
+    (status, res.json().await.unwrap_or_default())
+}
+
+async fn call_field(srv: &Server, call: Uuid, column: &str) -> Option<String> {
+    sqlx::query_scalar(&format!("SELECT {column} FROM voip_calls WHERE id = $1"))
+        .bind(call)
+        .fetch_one(&srv.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_recording_that_cannot_be_made_is_refused_before_the_phone_rings() {
+    // The 2026-12-22 call: Record ticked, consent given, and "not available" afterwards.
+    let srv = srv!(); // this deployment has recording switched off
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing_with_capture(&srv, org, &jwt).await;
+    let settings: Value = client()
+        .get(format!(
+            "{}/api/business/organizations/{org}/voip/settings",
+            base(&srv)
+        ))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        settings["capture_available"],
+        json!({"recording": false, "transcription": true})
+    );
+
+    let (status, body) = dial_recorded(&srv, org, &jwt).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "recording_unavailable_organization");
+    allow_recording(&srv, org).await;
+    let (status, body) = dial_recorded(&srv, org, &jwt).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "recording_unavailable_deployment");
+    let calls: i64 = sqlx::query_scalar("SELECT count(*) FROM voip_calls WHERE org_id = $1")
+        .bind(org)
+        .fetch_one(&srv.pool)
+        .await
+        .unwrap();
+    assert_eq!(calls, 0, "nothing was dialled and nothing was held");
+}
+
+#[tokio::test]
+async fn a_recording_whose_notice_was_lost_is_found_and_one_that_never_existed_says_so() {
+    let Some(srv) = setup_recording().await else {
+        eprintln!("skipping — no DATABASE_URL");
+        return;
+    };
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing_with_capture(&srv, org, &jwt).await;
+    allow_recording(&srv, org).await;
+    let provider = srv.provider.clone().unwrap();
+
+    let mut calls = Vec::new();
+    for _ in 0..2 {
+        let (status, body) = dial_recorded(&srv, org, &jwt).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let call = Uuid::parse_str(body["call_id"].as_str().unwrap()).unwrap();
+        let leg = LegId::new(
+            sqlx::query_scalar::<_, String>(
+                "SELECT provider_leg_ids[1] FROM voip_calls WHERE id = $1",
+            )
+            .bind(call)
+            .fetch_one(&srv.pool)
+            .await
+            .unwrap(),
+        );
+        post_event(&srv, call, &leg, "answered", None).await;
+        post_event(&srv, call, &leg, "dtmf", Some('1')).await;
+        assert_eq!(
+            call_field(&srv, call, "recording_status").await.as_deref(),
+            Some("recording")
+        );
+        sqlx::query(
+            "UPDATE voip_calls SET status = 'completed', ended_at = now() - interval '11 minutes'
+              WHERE id = $1",
+        )
+        .bind(call)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+        calls.push((call, leg));
+    }
+    let settle = || async {
+        voxtranslate_server::voip::capture::settle_recordings(&srv.pool, provider.as_ref(), 100)
+            .await
+            .unwrap()
+    };
+
+    // A provider that cannot answer is not a provider that said no.
+    provider.hold_recording(calls[0].1.as_str(), "rec-lost");
+    provider.fail_recording_lookups(voxtranslate_server::telephony::ProviderError::Unavailable {
+        detail: "down".into(),
+    });
+    settle().await;
+    assert_eq!(
+        call_field(&srv, calls[0].0, "recording_status")
+            .await
+            .as_deref(),
+        Some("recording")
+    );
+
+    provider.recover_recording_lookups();
+    settle().await;
+    assert_eq!(
+        call_field(&srv, calls[0].0, "recording_status")
+            .await
+            .as_deref(),
+        Some("saved")
+    );
+    assert_eq!(
+        call_field(&srv, calls[1].0, "recording_status")
+            .await
+            .as_deref(),
+        Some("failed")
+    );
+    assert_eq!(
+        call_field(&srv, calls[1].0, "recording_error")
+            .await
+            .as_deref(),
+        Some("not_delivered")
+    );
+
+    // And the found one plays: a link, for the person who made the call.
+    let r = client()
+        .get(format!(
+            "{}/api/business/organizations/{org}/voip/calls/{}/recording",
+            base(&srv),
+            calls[0].0
+        ))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let link: Value = r.json().await.unwrap();
+    assert!(link["url"].as_str().unwrap().contains("rec-lost"), "{link}");
+}
+
+#[tokio::test]
+async fn a_capture_the_recipient_refused_says_that_and_not_that_no_reason_was_recorded() {
+    let Some(srv) = setup_recording().await else {
+        eprintln!("skipping — no DATABASE_URL");
+        return;
+    };
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing_with_capture(&srv, org, &jwt).await;
+    allow_recording(&srv, org).await;
+    let (_, body) = dial_recorded(&srv, org, &jwt).await;
+    let call = Uuid::parse_str(body["call_id"].as_str().unwrap()).unwrap();
+    let leg = LegId::new(
+        sqlx::query_scalar::<_, String>("SELECT provider_leg_ids[1] FROM voip_calls WHERE id = $1")
+            .bind(call)
+            .fetch_one(&srv.pool)
+            .await
+            .unwrap(),
+    );
+    post_event(&srv, call, &leg, "answered", None).await;
+    post_event(&srv, call, &leg, "dtmf", Some('2')).await;
+    for (status, reason) in [
+        ("recording_status", "recording_reason"),
+        ("transcription_status", "transcription_reason"),
+    ] {
+        assert_eq!(
+            call_field(&srv, call, status).await.as_deref(),
+            Some("none")
+        );
+        assert_eq!(
+            call_field(&srv, call, reason).await.as_deref(),
+            Some("consent_declined")
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_failed_transcript_is_rebuilt_from_the_recording_but_only_with_consent() {
+    use voxtranslate_server::voip::capture;
+    let srv = srv!();
+    let (owner, _) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    let call = make_call(&srv, org, owner).await;
+    let set = |sql: &'static str| {
+        let pool = srv.pool.clone();
+        async move {
+            sqlx::query(sql).bind(call).execute(&pool).await.unwrap();
+        }
+    };
+    set(
+        "UPDATE voip_calls SET ended_at = now(), transcription_status = 'failed',
+                transcription_reason = 'no_speech_captured', recording_status = 'saved',
+                provider_recording_id = 'rec-9' WHERE id = $1",
+    )
+    .await;
+    // The recipient's yes covered a recording, not a transcript.
+    assert_eq!(
+        capture::begin_retranscription(&srv.pool, call)
+            .await
+            .unwrap(),
+        Err(capture::RetryRefusal::NotConsented)
+    );
+    set("UPDATE voip_calls SET transcription_started_at = now() WHERE id = $1").await;
+    assert_eq!(
+        capture::begin_retranscription(&srv.pool, call)
+            .await
+            .unwrap(),
+        Ok("rec-9".to_string())
+    );
+    // Taken: a second press finds nothing to do.
+    assert_eq!(
+        capture::begin_retranscription(&srv.pool, call)
+            .await
+            .unwrap(),
+        Err(capture::RetryRefusal::NothingToRetry)
+    );
+
+    let mut state = srv.state.clone();
+    state.transcripts = Some(voxtranslate_server::transcripts::TranscriptService::new(
+        srv.pool.clone(),
+    ));
+    let heard = voxtranslate_server::deepgram::DiarizedTranscript {
+        utterances: vec![voxtranslate_server::deepgram::DiarizedUtterance {
+            speaker: 0,
+            text: "arrivederci".into(),
+            start_ms: 4_000,
+            end_ms: 5_000,
+        }],
+        language: Some("it".into()),
+        duration_seconds: Some(6.0),
+    };
+    capture::store_utterances(&state, call, &heard)
+        .await
+        .unwrap();
+    assert_eq!(
+        call_field(&srv, call, "transcription_status")
+            .await
+            .as_deref(),
+        Some("ready")
+    );
+    let said: String = sqlx::query_scalar(
+        "SELECT te.original_text FROM transcript_events te
+           JOIN voip_calls c ON c.session_id = te.session_id WHERE c.id = $1",
+    )
+    .bind(call)
+    .fetch_one(&srv.pool)
+    .await
+    .unwrap();
+    assert_eq!(said, "arrivederci");
+}
+
+// ---- every analysis ends, and each half on its own (078) ------------------
+
+/// A finished call that asked for both halves, with something said in it.
+async fn analysed_call(srv: &Server, org: Uuid, owner: Uuid, minutes_ago: i32) -> (Uuid, Uuid) {
+    let call = make_call(srv, org, owner).await;
+    let session: Uuid = sqlx::query_scalar(
+        "UPDATE voip_calls SET status = 'completed', ai_analysis_requested = TRUE,
+                ai_summary_requested = TRUE, ai_sentiment_requested = TRUE,
+                transcription_status = 'ready', ended_at = now() - make_interval(mins => $2)
+          WHERE id = $1 RETURNING session_id",
+    )
+    .bind(call)
+    .bind(minutes_ago)
+    .fetch_one(&srv.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO transcript_events (session_id, event_type, speaker_peer_id, speaker_name,
+                                        original_text, original_lang, translations, ts)
+         VALUES ($1, 'speech', 'p1', 'Phone', 'ciao', 'it', '{}'::jsonb, now())",
+    )
+    .bind(session)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+    (call, session)
+}
+
+async fn ai_task(srv: &Server, call: Uuid, feature: &str) -> (String, Option<String>, i32) {
+    sqlx::query_as(
+        "SELECT status, error, attempts FROM voip_ai_tasks WHERE call_id = $1 AND feature = $2",
+    )
+    .bind(call)
+    .bind(feature)
+    .fetch_one(&srv.pool)
+    .await
+    .unwrap()
+}
+
+/// Put a half in `running` with the job it would have, as the sweep leaves it.
+async fn running(
+    srv: &Server,
+    call: Uuid,
+    feature: &str,
+    attempts: i32,
+    job: Option<(&str, &str)>,
+) {
+    sqlx::query(
+        "INSERT INTO voip_ai_tasks (call_id, feature, status, attempts, started_at)
+         VALUES ($1, $2, 'running', $3, now() - interval '10 minutes')
+         ON CONFLICT (call_id, feature) DO UPDATE
+            SET status = 'running', attempts = $3, started_at = now() - interval '10 minutes'",
+    )
+    .bind(call)
+    .bind(feature)
+    .bind(attempts)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+    if let Some((status, error)) = job {
+        sqlx::query(
+            "INSERT INTO ai_jobs (session_id, user_id, feature, params_key, status, error, updated_at)
+             SELECT session_id, user_id, $2, 'k', $3, NULLIF($4, ''), now() - interval '5 minutes'
+               FROM voip_calls WHERE id = $1
+             ON CONFLICT (session_id, feature, params_key) DO UPDATE
+                SET status = $3, error = NULLIF($4, ''), updated_at = now() - interval '5 minutes'",
+        )
+        .bind(call)
+        .bind(feature)
+        .bind(status)
+        .bind(error)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    }
+}
+
+async fn settle_ai(srv: &Server) {
+    voxtranslate_server::voip::analysis::settle_ai_tasks(&srv.pool, 500)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_analysis_whose_process_died_is_retried_then_reported_never_left_running() {
+    let srv = srv!();
+    let (owner, _) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    let (call, _) = analysed_call(&srv, org, owner, 5).await;
+
+    // A deploy killed the job mid-run: still `pending`, heartbeat long gone.
+    running(&srv, call, "report", 1, Some(("pending", ""))).await;
+    // And one that was marked running but never got a job at all.
+    running(&srv, call, "sentiment", 1, None).await;
+    settle_ai(&srv).await;
+    for f in ["report", "sentiment"] {
+        let (status, error, _) = ai_task(&srv, call, f).await;
+        assert_eq!(
+            (status.as_str(), error.as_deref()),
+            ("waiting", Some("interrupted")),
+            "{f}"
+        );
+    }
+    // Charged, then killed before the result was stored: running it again would charge again.
+    sqlx::query(
+        "INSERT INTO credit_transactions (user_id, amount, kind, balance_after, feature, session_id)
+         SELECT user_id, -0.05, 'ai_sentiment', 0, 'ai_sentiment', session_id
+           FROM voip_calls WHERE id = $1",
+    )
+    .bind(call)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+    running(&srv, call, "sentiment", 1, None).await;
+    settle_ai(&srv).await;
+    let (status, error, _) = ai_task(&srv, call, "sentiment").await;
+    assert_eq!(
+        (status.as_str(), error.as_deref()),
+        ("failed", Some("result_not_saved"))
+    );
+    // Out of attempts: it ends, with its reason.
+    running(&srv, call, "report", 3, Some(("pending", ""))).await;
+    settle_ai(&srv).await;
+    let (status, error, _) = ai_task(&srv, call, "report").await;
+    assert_eq!(
+        (status.as_str(), error.as_deref()),
+        ("failed", Some("interrupted"))
+    );
+}
+
+#[tokio::test]
+async fn a_failed_half_never_reruns_the_half_that_already_exists() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    let (call, session) = analysed_call(&srv, org, owner, 5).await;
+    sqlx::query(
+        "INSERT INTO session_reports (session_id, user_id, format, lang, markdown, model, cost)
+         VALUES ($1, $2, 'structured', 'it', '# ok', 'm', 0)",
+    )
+    .bind(session)
+    .bind(owner)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+    running(&srv, call, "report", 1, Some(("done", ""))).await;
+    running(&srv, call, "sentiment", 1, Some(("failed", "groq"))).await;
+    settle_ai(&srv).await;
+    assert_eq!(ai_task(&srv, call, "report").await.0, "ready");
+    assert_eq!(ai_task(&srv, call, "sentiment").await.0, "waiting");
+
+    // Not worth retrying: reported at once.
+    running(
+        &srv,
+        call,
+        "sentiment",
+        1,
+        Some(("failed", "insufficient_credits")),
+    )
+    .await;
+    settle_ai(&srv).await;
+    let (status, error, _) = ai_task(&srv, call, "sentiment").await;
+    assert_eq!(
+        (status.as_str(), error.as_deref()),
+        ("failed", Some("insufficient_credits"))
+    );
+
+    // The page can say exactly that, and the caller can ask again — for the failed half only.
+    let url = format!(
+        "{}/api/business/organizations/{org}/voip/calls/{call}",
+        base(&srv)
+    );
+    let d: Value = client()
+        .get(&url)
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(d["ai_tasks"]["report"]["status"], "ready", "{d}");
+    assert_eq!(d["ai_tasks"]["sentiment"]["error"], "insufficient_credits");
+    let r = client()
+        .post(format!("{url}/ai/retry"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::ACCEPTED);
+    assert_eq!(ai_task(&srv, call, "sentiment").await.0, "waiting");
+    assert_eq!(
+        ai_task(&srv, call, "report").await.0,
+        "ready",
+        "never charged again"
+    );
+    let r = client()
+        .post(format!("{url}/ai/retry"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CONFLICT, "nothing left to retry");
+
+    // An administrator cannot spend the caller's balance.
+    let (admin, admin_jwt) = user(&srv).await;
+    add_member(&srv, org, admin, "admin").await;
+    let r = client()
+        .post(format!("{url}/ai/retry"))
+        .bearer_auth(&admin_jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn an_analysis_with_nothing_to_analyse_ends_as_soon_as_the_transcript_does() {
+    let srv = srv!();
+    let (owner, _) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    let (call, _) = analysed_call(&srv, org, owner, 3).await;
+    sqlx::query("UPDATE voip_calls SET transcription_status = 'failed' WHERE id = $1")
+        .bind(call)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    settle_ai(&srv).await;
+    let (status, error, _) = ai_task(&srv, call, "report").await;
+    assert_eq!(
+        (status.as_str(), error.as_deref()),
+        ("failed", Some("no_transcript"))
+    );
+    // The words turn up after all.
+    sqlx::query("UPDATE voip_calls SET transcription_status = 'ready' WHERE id = $1")
+        .bind(call)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    settle_ai(&srv).await;
+    assert_eq!(ai_task(&srv, call, "report").await.0, "waiting");
 }
 
 // ---- sentiment enqueued alongside the report (fixed 1.58.5) ---------------
@@ -3920,7 +5039,7 @@ async fn the_sweep_also_queues_the_text_only_sentiment_analysis_the_caller_asked
         srv.pool.clone(),
     ));
 
-    voxtranslate_server::voip::webhook::enqueue_ai_analysis(&state, 50)
+    voxtranslate_server::voip::analysis::enqueue_ai_analysis(&state, 50)
         .await
         .unwrap();
 
@@ -3943,7 +5062,7 @@ async fn the_sweep_also_queues_the_text_only_sentiment_analysis_the_caller_asked
 
     // Idempotent: a second sweep tick (the sweep runs every minute forever) must not
     // enqueue a second sentiment job either — same one-time gate the report job relies on.
-    voxtranslate_server::voip::webhook::enqueue_ai_analysis(&state, 50)
+    voxtranslate_server::voip::analysis::enqueue_ai_analysis(&state, 50)
         .await
         .unwrap();
     let sentiment_jobs: i64 = sqlx::query_scalar(
@@ -6113,6 +7232,176 @@ async fn an_incoming_call_is_not_answered_until_a_person_picks_up() {
 }
 
 #[tokio::test]
+async fn a_call_that_comes_in_is_switched_on_answered_translated_and_paid_for() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing_with_capture(&srv, org, &jwt).await;
+    let ours = inbound_number(&srv, org).await;
+    let number: Uuid = sqlx::query_scalar(
+        "UPDATE voip_numbers SET inbound_enabled = FALSE WHERE e164 = $1 RETURNING id",
+    )
+    .bind(&ours)
+    .fetch_one(&srv.pool)
+    .await
+    .unwrap();
+    let voip = dial_url(&srv, org).trim_end_matches("/calls").to_string();
+    let put = |path: String, body: Value| {
+        let (url, jwt) = (format!("{voip}/numbers/{number}/{path}"), jwt.clone());
+        async move {
+            client()
+                .put(url)
+                .bearer_auth(&jwt)
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    assert_eq!(
+        put("inbound".into(), json!({"enabled": true})).await,
+        StatusCode::OK
+    );
+    let project: Uuid = sqlx::query_scalar(
+        "INSERT INTO projects (org_id, name, created_by) VALUES ($1, 'Desk', $2) RETURNING id",
+    )
+    .bind(org)
+    .bind(owner)
+    .fetch_one(&srv.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        put(
+            "routing".into(),
+            json!({"ring_mode": "owners", "no_answer_action": "voicemail",
+                   "stranger_language": "it", "project_id": project, "transcribe": true,
+                   "consent_policy": "press_key"})
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+
+    let leg = format!("leg-{}", Uuid::new_v4());
+    ring_us(&srv, &leg, &format!("+3932{:07}", rand_suffix()), &ours).await;
+    let ringing: Value = client()
+        .get(format!("{voip}/incoming"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let call = Uuid::parse_str(ringing["calls"][0]["id"].as_str().unwrap()).unwrap();
+    assert!(
+        ringing["calls"][0]["from"].as_str().unwrap().contains('•'),
+        "{ringing}"
+    );
+
+    let balance = || async {
+        sqlx::query_scalar::<_, i32>("SELECT credits_balance FROM organizations WHERE id = $1")
+            .bind(org)
+            .fetch_one(&srv.pool)
+            .await
+            .unwrap()
+    };
+    let before = balance().await;
+    let answer = client()
+        .post(format!("{voip}/calls/{call}/answer"))
+        .bearer_auth(&jwt)
+        .json(&json!({"language": "es"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), StatusCode::OK);
+    let held = before - balance().await;
+    assert!(held > 0, "nothing was held for a call that costs money");
+
+    // One announcement, from the carrier's own event, and nothing kept until they agree.
+    let leg = LegId::new(leg);
+    post_event(&srv, call, &leg, "answered", None).await;
+    let asked = srv
+        .provider
+        .as_ref()
+        .unwrap()
+        .commands()
+        .iter()
+        .filter(|c| matches!(c, MockCommand::Gather(l, _) if *l == leg))
+        .count();
+    assert_eq!(asked, 1);
+    assert_eq!(
+        call_field(&srv, call, "consent_status").await.as_deref(),
+        Some("pending")
+    );
+    post_event(&srv, call, &leg, "dtmf", Some('1')).await;
+    let (source, target, filed, stamped): (String, String, Option<Uuid>, bool) = sqlx::query_as(
+        "SELECT source_language, target_language, project_id,
+                transcription_started_at IS NOT NULL FROM voip_calls WHERE id = $1",
+    )
+    .bind(call)
+    .fetch_one(&srv.pool)
+    .await
+    .unwrap();
+    assert_eq!((source.as_str(), target.as_str()), ("es", "it"));
+    assert_eq!(filed, Some(project));
+    assert!(stamped);
+
+    // A minute later it is over: billed for the minute, and the rest handed back.
+    sqlx::query("UPDATE voip_calls SET answered_at = now() - interval '60 seconds' WHERE id = $1")
+        .bind(call)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    post_event(&srv, call, &leg, "hangup", None).await;
+    let paid = before - balance().await;
+    assert!(paid > 0 && paid < held, "held {held}, paid {paid}");
+}
+
+#[tokio::test]
+async fn a_call_the_organisation_cannot_pay_for_is_not_connected() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing(&srv, org, &jwt, 5).await;
+    let ours = inbound_number(&srv, org).await;
+    let leg = format!("leg-{}", Uuid::new_v4());
+    ring_us(&srv, &leg, &format!("+3932{:07}", rand_suffix()), &ours).await;
+    sqlx::query("UPDATE organizations SET credits_balance = 0 WHERE id = $1")
+        .bind(org)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    let call: Uuid =
+        sqlx::query_scalar("SELECT id FROM voip_calls WHERE $1 = ANY(provider_leg_ids)")
+            .bind(&leg)
+            .fetch_one(&srv.pool)
+            .await
+            .unwrap();
+    let r = client()
+        .post(format!("{}/{call}/answer", dial_url(&srv, org)))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::PAYMENT_REQUIRED);
+    assert!(!answered(&srv, &leg));
+    // The claim went back with it: once there is credit, the same call can still be taken.
+    sqlx::query("UPDATE organizations SET credits_balance = 5000 WHERE id = $1")
+        .bind(org)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    let r = client()
+        .post(format!("{}/{call}/answer", dial_url(&srv, org)))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn a_carrier_retry_of_the_same_incoming_call_does_not_create_or_ring_twice() {
     let srv = srv!();
     let (owner, jwt) = user(&srv).await;
@@ -6516,6 +7805,156 @@ async fn allow_recording(srv: &Server, org: Uuid) {
 }
 
 #[tokio::test]
+async fn a_missed_call_nobody_finished_is_found_again_and_hung_up() {
+    let _serial = SWEEP_LOCK.lock().await;
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing(&srv, org, &jwt, 5).await;
+    let ours = inbound_number(&srv, org).await;
+    let leg = format!("leg-{}", Uuid::new_v4());
+    ring_us(&srv, &leg, &format!("+3932{:07}", rand_suffix()), &ours).await;
+    // As a pass that died between giving up on the call and doing something about it left it.
+    sqlx::query(
+        "UPDATE voip_calls SET missed = TRUE, ring_deadline_at = NULL,
+                updated_at = now() - interval '4 minutes' WHERE org_id = $1",
+    )
+    .bind(org)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+    voxtranslate_server::voip::inbound::sweep_unanswered(
+        &srv.state,
+        &srv.pool,
+        srv.provider.as_ref().unwrap().as_ref(),
+        10_000,
+    )
+    .await
+    .unwrap();
+    let status: String = sqlx::query_scalar("SELECT status FROM voip_calls WHERE org_id = $1")
+        .bind(org)
+        .fetch_one(&srv.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "completed");
+    assert!(srv
+        .provider
+        .as_ref()
+        .unwrap()
+        .commands()
+        .iter()
+        .any(|c| matches!(c, MockCommand::Hangup(l) if l.as_str() == leg)));
+}
+
+#[tokio::test]
+async fn a_caller_who_could_not_be_told_is_never_recorded_and_costs_nothing() {
+    let _serial = SWEEP_LOCK.lock().await;
+    let Some(srv) = setup_recording().await else {
+        eprintln!("skipping — no DATABASE_URL");
+        return;
+    };
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing(&srv, org, &jwt, 5).await;
+    allow_recording(&srv, org).await;
+    let ours = inbound_number(&srv, org).await;
+    let balance = || async {
+        sqlx::query_scalar::<_, i32>("SELECT credits_balance FROM organizations WHERE id = $1")
+            .bind(org)
+            .fetch_one(&srv.pool)
+            .await
+            .unwrap()
+    };
+    let before = balance().await;
+    let leg = format!("leg-{}", Uuid::new_v4());
+    ring_us(&srv, &leg, &format!("+3932{:07}", rand_suffix()), &ours).await;
+    sqlx::query(
+        "UPDATE voip_calls SET consent_policy = 'notice_only', ring_deadline_at = now() - interval '1 minute' WHERE org_id = $1",
+    )
+    .bind(org)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+    let provider = srv.provider.as_ref().expect("mock");
+    provider.fail_plays(voxtranslate_server::telephony::ProviderError::Unavailable {
+        detail: "no voice".into(),
+    });
+    voxtranslate_server::voip::inbound::sweep_unanswered(
+        &srv.state,
+        &srv.pool,
+        provider.as_ref(),
+        10_000,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !provider.is_recording(&LegId::new(leg)),
+        "recorded without a word"
+    );
+    let (status, recording): (String, String) =
+        sqlx::query_as("SELECT status, recording_status FROM voip_calls WHERE org_id = $1")
+            .bind(org)
+            .fetch_one(&srv.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (status.as_str(), recording.as_str()),
+        ("completed", "failed")
+    );
+    assert_eq!(balance().await, before, "the hold was not handed back");
+}
+
+#[tokio::test]
+async fn a_number_that_asks_for_a_key_never_records_a_message_without_it() {
+    let _serial = SWEEP_LOCK.lock().await;
+    let Some(srv) = setup_recording().await else {
+        eprintln!("skipping — no DATABASE_URL");
+        return;
+    };
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing(&srv, org, &jwt, 5).await;
+    allow_recording(&srv, org).await;
+    // No routing row: the documented defaults are voicemail and `press_key`.
+    let ours = inbound_number(&srv, org).await;
+    let leg = format!("leg-{}", Uuid::new_v4());
+    ring_us(&srv, &leg, &format!("+3932{:07}", rand_suffix()), &ours).await;
+    sqlx::query(
+        "UPDATE voip_calls SET ring_deadline_at = now() - interval '1 minute' WHERE org_id = $1",
+    )
+    .bind(org)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+    let provider = srv.provider.as_ref().expect("mock");
+    voxtranslate_server::voip::inbound::sweep_unanswered(
+        &srv.state,
+        &srv.pool,
+        provider.as_ref(),
+        10_000,
+    )
+    .await
+    .unwrap();
+    let row: (String, String, Option<String>) = sqlx::query_as(
+        "SELECT status, recording_status, failure_reason FROM voip_calls WHERE org_id = $1",
+    )
+    .bind(org)
+    .fetch_one(&srv.pool)
+    .await
+    .unwrap();
+    assert_eq!(row.0, "completed");
+    assert_eq!(row.1, "none");
+    assert_eq!(row.2.as_deref(), Some("voicemail_needs_notice_only"));
+    let commands = provider.commands();
+    assert!(!commands
+        .iter()
+        .any(|c| matches!(c, MockCommand::StartRecording(l, _) if l.as_str() == leg)));
+    assert!(commands
+        .iter()
+        .any(|c| matches!(c, MockCommand::Hangup(l) if l.as_str() == leg)));
+}
+
+#[tokio::test]
 async fn an_unanswered_call_takes_a_message_and_then_closes_it() {
     let _serial = SWEEP_LOCK.lock().await;
     // Spec 0116 R4 promised voicemail, and the first cut of the sweep only marked the call
@@ -6537,8 +7976,9 @@ async fn an_unanswered_call_takes_a_message_and_then_closes_it() {
         .await
         .unwrap();
     sqlx::query(
-        "INSERT INTO voip_number_routing (number_id, org_id, no_answer_action)
-         VALUES ($1, $2, 'voicemail')",
+        "INSERT INTO voip_number_routing (number_id, org_id, no_answer_action, record,
+                                          transcribe, consent_policy)
+         VALUES ($1, $2, 'voicemail', TRUE, TRUE, 'notice_only')",
     )
     .bind(number_id)
     .bind(org)
@@ -6584,7 +8024,33 @@ async fn an_unanswered_call_takes_a_message_and_then_closes_it() {
         missed,
         "a call that went to voicemail is still a missed call"
     );
-    assert_eq!(recording, "pending");
+    assert_eq!(recording, "recording");
+    // A key pressed while leaving a message answers no question, because none was put.
+    let (call, leg): (Uuid, String) =
+        sqlx::query_as("SELECT id, provider_leg_ids[1] FROM voip_calls WHERE org_id = $1")
+            .bind(org)
+            .fetch_one(&srv.pool)
+            .await
+            .unwrap();
+    let leg = LegId::new(leg);
+    for key in ['1', '5'] {
+        post_event(&srv, call, &leg, "dtmf", Some(key)).await;
+    }
+    assert_eq!(
+        call_field(&srv, call, "consent_status").await.as_deref(),
+        Some("not_required")
+    );
+    assert_eq!(
+        call_field(&srv, call, "recording_status").await.as_deref(),
+        Some("recording")
+    );
+    assert!(!srv
+        .provider
+        .as_ref()
+        .unwrap()
+        .commands()
+        .iter()
+        .any(|c| matches!(c, MockCommand::StartMedia(l, _) if *l == leg)));
 
     let provider = srv.provider.as_ref().expect("mock");
     assert!(
