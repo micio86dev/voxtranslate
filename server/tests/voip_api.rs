@@ -3304,6 +3304,53 @@ async fn a_segment_spoken_before_consent_is_dropped_and_one_after_it_is_kept() {
 }
 
 #[tokio::test]
+async fn a_call_that_will_never_be_transcribed_stops_costing_a_query_per_segment() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    // `enable_dialing` asks for no transcription, so the call never leaves `none`.
+    enable_dialing(&srv, org, &jwt, 5).await;
+    let (call_id, _leg) = dial_and_answer(&srv, org, &jwt, "zh").await;
+    let session_id: Uuid = sqlx::query_scalar("SELECT session_id FROM voip_calls WHERE id = $1")
+        .bind(call_id)
+        .fetch_one(&srv.pool)
+        .await
+        .unwrap();
+    let svc = voxtranslate_server::transcripts::TranscriptService::new(srv.pool.clone())
+        .for_call(call_id);
+    let say = || voxtranslate_server::transcripts::TranscriptEvent {
+        session_id,
+        kind: voxtranslate_server::transcripts::EventKind::Speech,
+        speaker_peer_id: "phone".into(),
+        speaker_user_id: None,
+        speaker_name: "Phone".into(),
+        original_text: "never".into(),
+        original_lang: "zh".into(),
+        translations: Default::default(),
+        ts: chrono::Utc::now(),
+    };
+    svc.record(say());
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // The call is now known never to be transcribed. Even if it were stamped from here on,
+    // the gate has stopped asking — proof that it is no longer querying per event.
+    sqlx::query("UPDATE voip_calls SET transcription_started_at = now() WHERE id = $1")
+        .bind(call_id)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    svc.record(say());
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    svc.flush().await;
+    let kept: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM transcript_events WHERE session_id = $1")
+            .bind(session_id)
+            .fetch_one(&srv.pool)
+            .await
+            .unwrap();
+    assert_eq!(kept, 0, "a closed gate asks nothing and keeps nothing");
+}
+
+#[tokio::test]
 async fn a_recipient_who_could_not_be_told_is_never_captured() {
     // The compliance branch. If the announcement cannot be delivered — the carrier refuses
     // the `speak`, or cannot speak at all — the call carries on and capture does NOT start.

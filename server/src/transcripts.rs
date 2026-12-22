@@ -186,6 +186,10 @@ struct CallGate {
     /// The moment capture was permitted, latched once seen; the stamp is never cleared
     /// mid-call. An event is kept only if it was SPOKEN at or after it.
     stamp: std::sync::Arc<std::sync::OnceLock<DateTime<Utc>>>,
+    /// Latched when the call is no longer waiting for permission and never got it (no
+    /// transcription requested, or consent refused). Without this a call that will never
+    /// be transcribed would still cost one query per event for its whole length.
+    closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl TranscriptService {
@@ -217,6 +221,7 @@ impl TranscriptService {
             gate: Some(CallGate {
                 call_id,
                 stamp: Default::default(),
+                closed: Default::default(),
             }),
             ..self.clone()
         }
@@ -311,22 +316,31 @@ impl TranscriptService {
             }
             return;
         }
+        if gate.closed.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         let (pool, tx) = (self.pool.clone(), self.tx.clone());
         tokio::spawn(async move {
-            let stamped = sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
-                "SELECT transcription_started_at FROM voip_calls WHERE id = $1",
+            let stamped = sqlx::query_as::<_, (Option<DateTime<Utc>>, String)>(
+                "SELECT transcription_started_at, transcription_status
+                   FROM voip_calls WHERE id = $1",
             )
             .bind(gate.call_id)
             .fetch_optional(&pool)
             .await;
             match stamped {
-                Ok(Some(Some(stamp))) => {
+                Ok(Some((Some(stamp), _))) => {
                     let stamp = *gate.stamp.get_or_init(|| stamp);
                     if event.ts >= stamp {
                         let _ = tx.send(RecorderMsg::Event(Box::new(event)));
                     }
                 }
-                Ok(_) => {}
+                // Still `live` and not yet permitted: the consent step is open, so ask again
+                // on the next event. Anything else will never be permitted — stop asking.
+                Ok(Some((None, status))) if status == "live" => {}
+                Ok(_) => gate
+                    .closed
+                    .store(true, std::sync::atomic::Ordering::Relaxed),
                 Err(e) => {
                     tracing::error!(call_id = %gate.call_id, error = %e,
                         "could not read consent state; not transcribing");
