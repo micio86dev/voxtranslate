@@ -174,6 +174,22 @@ type EventRow = (
 pub struct TranscriptService {
     pool: Pool,
     tx: mpsc::UnboundedSender<RecorderMsg>,
+    /// Set on a clone handed to a telephone leg: events are kept only once the call row
+    /// carries `transcription_started_at`. See [`TranscriptService::for_call`].
+    gate: Option<CallGate>,
+}
+
+/// "May this call keep words yet?", asked per event rather than once at session start.
+#[derive(Clone)]
+struct CallGate {
+    call_id: Uuid,
+    /// The moment capture was permitted, latched once seen; the stamp is never cleared
+    /// mid-call. An event is kept only if it was SPOKEN at or after it.
+    stamp: std::sync::Arc<std::sync::OnceLock<DateTime<Utc>>>,
+    /// Latched when the call is no longer waiting for permission and never got it (no
+    /// transcription requested, or consent refused). Without this a call that will never
+    /// be transcribed would still cost one query per event for its whole length.
+    closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl TranscriptService {
@@ -181,7 +197,34 @@ impl TranscriptService {
     pub fn new(pool: Pool) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         tokio::spawn(run_recorder(pool.clone(), rx));
-        Self { pool, tx }
+        Self {
+            pool,
+            tx,
+            gate: None,
+        }
+    }
+
+    /// A clone that keeps an event only once `call_id` has been permitted to transcribe
+    /// (`voip_calls.transcription_started_at`, written by `voip::disclosure::start_capture`
+    /// after the disclosure is on the record and any consent gate is answered).
+    ///
+    /// The permission arrives AFTER the engine session opens — a press-key gate is
+    /// answered seconds into the call — so deciding once at session start (as this used to)
+    /// meant a call with a consent step never transcribed anything, silently. Asking per
+    /// event closes that: words spoken before the stamp are dropped, words after it kept.
+    /// "Spoken" is the event's own `ts` (stamped before translation), not the moment it is
+    /// recorded: a sentence said before consent whose translation comes back after it must
+    /// still be dropped.
+    /// Fails closed: an unreadable row or a query error keeps nothing.
+    pub fn for_call(&self, call_id: Uuid) -> Self {
+        Self {
+            gate: Some(CallGate {
+                call_id,
+                stamp: Default::default(),
+                closed: Default::default(),
+            }),
+            ..self.clone()
+        }
     }
 
     /// Ensure the session row exists. Idempotent — every joiner calls it, the
@@ -263,7 +306,47 @@ impl TranscriptService {
     /// Queue an event for batched insertion. Fire-and-forget: never blocks the
     /// subtitle/chat hot path.
     pub fn record(&self, event: TranscriptEvent) {
-        let _ = self.tx.send(RecorderMsg::Event(Box::new(event)));
+        let Some(gate) = self.gate.clone() else {
+            let _ = self.tx.send(RecorderMsg::Event(Box::new(event)));
+            return;
+        };
+        if let Some(stamp) = gate.stamp.get() {
+            if event.ts >= *stamp {
+                let _ = self.tx.send(RecorderMsg::Event(Box::new(event)));
+            }
+            return;
+        }
+        if gate.closed.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let (pool, tx) = (self.pool.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let stamped = sqlx::query_as::<_, (Option<DateTime<Utc>>, String)>(
+                "SELECT transcription_started_at, transcription_status
+                   FROM voip_calls WHERE id = $1",
+            )
+            .bind(gate.call_id)
+            .fetch_optional(&pool)
+            .await;
+            match stamped {
+                Ok(Some((Some(stamp), _))) => {
+                    let stamp = *gate.stamp.get_or_init(|| stamp);
+                    if event.ts >= stamp {
+                        let _ = tx.send(RecorderMsg::Event(Box::new(event)));
+                    }
+                }
+                // Still `live` and not yet permitted: the consent step is open, so ask again
+                // on the next event. Anything else will never be permitted — stop asking.
+                Ok(Some((None, status))) if status == "live" => {}
+                Ok(_) => gate
+                    .closed
+                    .store(true, std::sync::atomic::Ordering::Relaxed),
+                Err(e) => {
+                    tracing::error!(call_id = %gate.call_id, error = %e,
+                        "could not read consent state; not transcribing");
+                }
+            }
+        });
     }
 
     /// Barrier: resolves once everything queued so far is in the database.

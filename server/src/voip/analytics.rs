@@ -55,6 +55,9 @@ struct Bucket {
 struct DayPoint {
     day: String,
     calls: i64,
+    /// Seconds on the wire that day. The chart's tooltip used to hard-code zero minutes,
+    /// which read "3 calls, 0 min" for calls that had plainly been spoken.
+    seconds: i64,
 }
 
 /// `GET …/voip/analytics?days=30` (admin+).
@@ -146,7 +149,8 @@ pub async fn summary(
 
     let by_day: Vec<DayPoint> = sqlx::query_as(
         "SELECT to_char(date_trunc('day', started_at), 'YYYY-MM-DD') AS day,
-                count(*)::bigint AS calls
+                count(*)::bigint AS calls,
+                COALESCE(sum(duration_seconds), 0)::bigint AS seconds
            FROM voip_calls
           WHERE org_id = $1 AND started_at >= now() - make_interval(days => $2::int)
           GROUP BY 1 ORDER BY 1",
@@ -202,19 +206,23 @@ pub async fn summary(
     // call did not use (`voip_hold_release`, a positive amount) — and it includes the number purchases
     // and renewals a call row knows nothing about. Two different questions, answered
     // separately rather than added into one number that means neither.
-    let telephony_spend: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(-sum(amount), 0)::bigint
+    // Split in two, because the two answer different questions and one number hid which:
+    // what CALLS cost (held, handed back, overage) and what NUMBERS cost (bought, renewed).
+    let (calls_spend, numbers_spend): (i64, i64) = sqlx::query_as(
+        "SELECT COALESCE(-sum(amount) FILTER (WHERE type IN
+                    ('voip_hold', 'voip_hold_release', 'voip_overage')), 0)::bigint,
+                COALESCE(-sum(amount) FILTER (WHERE type IN
+                    ('voip_number_purchase', 'voip_number_renewal')), 0)::bigint
            FROM organization_credits_transactions
           WHERE org_id = $1
-            AND created_at >= now() - make_interval(days => $2::int)
-            AND type IN ('voip_hold', 'voip_hold_release', 'voip_overage',
-                         'voip_number_purchase', 'voip_number_renewal')",
+            AND created_at >= now() - make_interval(days => $2::int)",
     )
     .bind(org_id)
     .bind(days as i32)
     .fetch_one(pool)
     .await
     .map_err(db_err)?;
+    let telephony_spend = calls_spend + numbers_spend;
 
     // No provider cost and no margin anywhere in here — spec 0112 R6, which applies to
     // every surface and not only to the call record.
@@ -230,6 +238,8 @@ pub async fn summary(
         "calls_awaiting_carrier_match": cost_open,
         "calls_by_day": by_day,
         "telephony_credits_spent": telephony_spend,
+        "calls_credits_spent": calls_spend,
+        "numbers_credits_spent": numbers_spend,
     }))
     .into_response())
 }

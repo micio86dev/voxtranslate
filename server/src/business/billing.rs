@@ -40,12 +40,68 @@ pub struct PurchaseReq {
 
 #[derive(FromRow, Serialize)]
 struct LedgerRow {
+    id: Uuid,
     amount: i32,
     #[sqlx(rename = "type")]
     #[serde(rename = "type")]
     kind: String,
     description: Option<String>,
+    /// The phone call this row belongs to, when it belongs to one — lets the ledger link a
+    /// hold, its release and the final charge back to the call they were for.
+    call_id: Option<Uuid>,
     created_at: DateTime<Utc>,
+}
+
+/// One page of the ledger plus the cursor for the next, newest first.
+///
+/// The cursor is `(created_at, id)` — `created_at` alone repeats (a hold and its release can
+/// share a millisecond), and a repeated key makes a page boundary skip or duplicate rows.
+async fn ledger_page(
+    pool: &crate::db::Pool,
+    org_id: Uuid,
+    limit: i64,
+    before: Option<(DateTime<Utc>, Uuid)>,
+) -> Result<(Vec<LedgerRow>, Option<String>), sqlx::Error> {
+    let (before_at, before_id) = before.unzip();
+    let mut rows: Vec<LedgerRow> = sqlx::query_as(
+        "SELECT t.id, t.amount, t.type, t.description, c.id AS call_id, t.created_at
+           FROM organization_credits_transactions t
+           LEFT JOIN voip_calls c ON c.session_id = t.session_id AND c.org_id = t.org_id
+          WHERE t.org_id = $1
+            AND ($2::timestamptz IS NULL OR (t.created_at, t.id) < ($2, $3))
+          ORDER BY t.created_at DESC, t.id DESC
+          LIMIT $4",
+    )
+    .bind(org_id)
+    .bind(before_at)
+    .bind(before_id)
+    .bind(limit + 1)
+    .fetch_all(pool)
+    .await?;
+    let next = if rows.len() as i64 > limit {
+        rows.truncate(limit as usize);
+        rows.last()
+            .map(|r| format!("{}|{}", r.created_at.to_rfc3339(), r.id))
+    } else {
+        None
+    };
+    Ok((rows, next))
+}
+
+fn parse_cursor(raw: &str) -> Option<(DateTime<Utc>, Uuid)> {
+    let (at, id) = raw.split_once('|')?;
+    Some((
+        DateTime::parse_from_rfc3339(at).ok()?.with_timezone(&Utc),
+        Uuid::parse_str(id).ok()?,
+    ))
+}
+
+#[derive(serde::Deserialize)]
+pub struct LedgerQuery {
+    #[serde(default)]
+    limit: Option<i64>,
+    #[serde(default)]
+    before: Option<String>,
 }
 
 fn svc_unavailable(msg: &str) -> Response {
@@ -360,6 +416,7 @@ pub async fn credits(
     State(state): State<AppState>,
     user: AuthUser,
     Path(org_id): Path<Uuid>,
+    axum::extract::Query(q): axum::extract::Query<LedgerQuery>,
 ) -> Result<Response, Response> {
     let pool = require_pool(&state)?;
     require_role(pool, org_id, user.user_id, ADMIN).await?;
@@ -370,17 +427,72 @@ pub async fn credits(
             .fetch_one(pool)
             .await
             .map_err(db_err)?;
-    let txns: Vec<LedgerRow> = sqlx::query_as(
-        "SELECT amount, type, description, created_at
-         FROM organization_credits_transactions
-         WHERE org_id = $1 ORDER BY created_at DESC LIMIT 50",
-    )
-    .bind(org_id)
-    .fetch_all(pool)
-    .await
-    .map_err(db_err)?;
+    let before = match q.before.as_deref() {
+        None => None,
+        Some(raw) => Some(parse_cursor(raw).ok_or_else(|| {
+            (StatusCode::BAD_REQUEST, "invalid cursor".to_string()).into_response()
+        })?),
+    };
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let (txns, next_cursor) = ledger_page(pool, org_id, limit, before)
+        .await
+        .map_err(db_err)?;
 
-    Ok(Json(json!({ "balance": balance, "transactions": txns })).into_response())
+    Ok(Json(json!({
+        "balance": balance,
+        "transactions": txns,
+        "next_cursor": next_cursor,
+    }))
+    .into_response())
+}
+
+/// `GET /api/business/organizations/{org_id}/credits/export` — the whole ledger as CSV
+/// (owner/admin), so a finance team can reconcile it against an invoice without paging.
+///
+/// Capped at 50 000 rows; a spreadsheet that long is not a useful reconciliation tool and
+/// an unbounded export is an easy way to hold a connection open.
+pub async fn credits_export(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(org_id): Path<Uuid>,
+) -> Result<Response, Response> {
+    let pool = require_pool(&state)?;
+    require_role(pool, org_id, user.user_id, ADMIN).await?;
+    let (rows, _) = ledger_page(pool, org_id, 50_000, None)
+        .await
+        .map_err(db_err)?;
+    // A cell that starts with = + - @ is a formula to a spreadsheet; the description can
+    // carry text a customer typed, so neutralise it.
+    let cell = |v: &str| {
+        let safe = if v.starts_with(['=', '+', '-', '@']) {
+            format!("'{v}")
+        } else {
+            v.to_string()
+        };
+        format!("\"{}\"", safe.replace('"', "\"\""))
+    };
+    let mut out = String::from("created_at,type,amount,call_id,description\n");
+    for r in rows {
+        out.push_str(&format!(
+            "{},{},{},{},{}\n",
+            r.created_at.to_rfc3339(),
+            cell(&r.kind),
+            r.amount,
+            r.call_id.map(|c| c.to_string()).unwrap_or_default(),
+            cell(r.description.as_deref().unwrap_or("")),
+        ));
+    }
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                "attachment; filename=\"credits-ledger.csv\"",
+            ),
+        ],
+        out,
+    )
+        .into_response())
 }
 
 /// `GET /api/business/organizations/{org_id}/invoices` — the org's invoices,

@@ -317,6 +317,18 @@ Authorization: Bearer <admin or owner token>
   (`voip.diagnostics.viewed`, destination masked).
 - A tier that cannot carry phone audio (client-direct engines such as Enhanced) is refused,
   never substituted.
+- Enhanced is meetings-only: it is not offered in the dialer or in phone settings, and saving it as the
+  default is refused (`engine_not_available…`). Migration 075 moved any organisation whose stored phone
+  default was Enhanced to **Standard** (never to a pricier tier), kept the old value in
+  `default_engine_migrated_from`, and settings + dialer show a notice until an admin dismisses it
+  (`DELETE …/voip/settings/engine-notice`). Past calls keep their own tier and stay readable.
+- Pricing detail in the response: `rate.raw_cost_per_minute` (the carrier's deck rate before any
+  stale margin), `rate.fetched_at` / `fresh_until` / `expires_at`, `rate.stale_margin_percent`,
+  `quote.markup_amount` / `markup_percent`, and `quote.breakdown` (translation, destination,
+  stale margin, other — the lines sum exactly to `price_per_minute`). The same `breakdown` and a
+  `caller_id_options` list come back from the dialer's `POST …/voip/quote`.
+- `GET /version` reports the server version, commit and `started_at` (when this deploy began
+  serving); phone settings shows it next to the dashboard build and the signed-in account.
 
 ## 8. Rollback
 
@@ -333,3 +345,24 @@ Authorization: Bearer <admin or owner token>
 
 Nothing here needs a migration to be reverted. `056_voip.sql` only adds tables and one
 partial index; leaving it applied with the feature off is inert.
+
+## 7c. Carrier details on the call page
+
+`GET …/voip/calls/{id}` also returns what the carrier reported, so a ticket with the carrier can be
+matched to a call: `provider`, `provider_region`, `provider_leg_ids`, `answered_at`, `hangup_cause`,
+`sip_code`, `billed_sec` and `provider_cost_reason`. These are facts about the call, shown to every
+member. Our own cost and margin are NOT in the payload (spec 0112 R6): the page says only whether
+the carrier's rating is final, or why it is not yet (`provider_cost_not_exposed`).
+
+## Compliance and go-live checklist
+
+Contractual and account-side items that code cannot do for you:
+
+- [ ] Telnyx **DPA** signed for the account that carries production traffic.
+- [ ] Data residency confirmed: Telnyx region used for media and recordings (EU/Frankfurt), and where call detail records are stored.
+- [ ] `VOIP_RECORDING_ENABLED` set deliberately in production (default is off; recording stays off per call until the org opts in and the recipient consents).
+- [ ] Caller ID: the default line shown on the Numbers page matches the number verified at Telnyx.
+- [ ] Balance alert configured at Telnyx (a dry balance fails calls at the carrier, not in our UI).
+- [ ] After the first real call, read the usage probe log lines to learn the per-call cost shape before enabling the cost reconciler.
+
+Known gaps, stated rather than hidden: forwarding on no-answer is configurable but not executed (the caller is released and the call is listed as missed); summary and sentiment are still one toggle (`ai_analysis_enabled`); stuck-state alerts are logged by the sweeps but not paged.

@@ -337,6 +337,7 @@ mod tests {
         Rate {
             prefix: "39".into(),
             cost_per_minute: cost.parse().unwrap(),
+            raw_cost_per_minute: cost.parse().unwrap(),
             description: "test".into(),
             fetched_at: Utc::now(),
             origination: String::new(),
