@@ -1053,6 +1053,18 @@ pub trait TelephonyProvider: Send + Sync {
     /// bytes in place while telling the person they were erased.
     async fn delete_recording(&self, recording_id: &str) -> Result<(), ProviderError>;
 
+    /// The id of the recording made on `leg`, when the provider has one.
+    ///
+    /// For the call whose "recording saved" notice never arrived. `Ok(None)` is an answer —
+    /// there is no such file — and the caller will tell the customer so; anything uncertain
+    /// must be an `Err`. The default is `Err`, because a provider that cannot look must not
+    /// be read as one that looked and found nothing.
+    async fn find_recording(&self, _leg: &LegId) -> Result<Option<String>, ProviderError> {
+        Err(ProviderError::Unsupported {
+            operation: "look up a recording by leg",
+        })
+    }
+
     /// A fresh, short-lived URL to download a saved recording (spec 0111 R21, gap fixed
     /// 1.58.5). `Ok(None)` means "nothing to hand out" — the provider has no such
     /// recording (already purged by retention, or never existed) or has not produced a

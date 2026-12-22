@@ -81,6 +81,9 @@ struct MockState {
     play_error: Option<ProviderError>,
     deleted_recordings: Vec<String>,
     delete_recording_error: Option<ProviderError>,
+    /// Recordings the provider holds, by leg — for a delivery notice that was lost.
+    held_recordings: std::collections::HashMap<String, String>,
+    find_recording_error: Option<ProviderError>,
     recording_download_error: Option<ProviderError>,
     /// Numbers this fake carrier has sold, keyed by the idempotency key the caller used.
     /// Keyed by OUR key rather than by the number, because that is the property under
@@ -306,6 +309,23 @@ impl MockTelephonyProvider {
     /// Make the next delete fail, so erasure's abort-and-stay-retryable path is testable.
     pub fn fail_recording_deletes(&self, err: ProviderError) {
         self.lock().delete_recording_error = Some(err);
+    }
+
+    /// Give the provider a file for `leg` that it never announced.
+    pub fn hold_recording(&self, leg: &str, recording_id: &str) {
+        self.lock()
+            .held_recordings
+            .insert(leg.to_string(), recording_id.to_string());
+    }
+
+    /// Make every recording lookup fail.
+    pub fn fail_recording_lookups(&self, err: ProviderError) {
+        self.lock().find_recording_error = Some(err);
+    }
+
+    /// Let recording lookups answer again.
+    pub fn recover_recording_lookups(&self) {
+        self.lock().find_recording_error = None;
     }
 
     /// Make the next `recording_download_url` call fail, so the route's error handling is
@@ -587,6 +607,14 @@ impl TelephonyProvider for MockTelephonyProvider {
         st.commands.push(MockCommand::StopRecording(leg.clone()));
         st.recording_legs.retain(|l| l != leg);
         Ok(())
+    }
+
+    async fn find_recording(&self, leg: &LegId) -> Result<Option<String>, ProviderError> {
+        let st = self.lock();
+        if let Some(err) = st.find_recording_error.clone() {
+            return Err(err);
+        }
+        Ok(st.held_recordings.get(leg.as_str()).cloned())
     }
 
     async fn recording_download_url(

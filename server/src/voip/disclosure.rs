@@ -198,7 +198,7 @@ pub async fn announce_on_answer(
         Delivery::NotAnnounced { reason } => {
             crate::metrics::record_voip_disclosure_failure();
             tracing::error!(%call_id, reason, "capture disabled: the recipient was never told");
-            stop_wanting_capture(pool, call_id).await?;
+            stop_wanting_capture(pool, call_id, "announcement_failed").await?;
 
             // And settle the gate, because nothing else can. `time_out_pending_consent`
             // only looks at rows with a `disclosure_played_at`, and by definition this call
@@ -348,10 +348,18 @@ pub async fn time_out_pending_consent(
 /// 'none'` reads unambiguously as "we asked, they said no, nothing was kept" — the exact
 /// sentence an auditor needs. A second column saying the same thing is a second column
 /// that can disagree with the first.
-async fn stop_wanting_capture(pool: &Pool, call_id: Uuid) -> Result<(), sqlx::Error> {
+async fn stop_wanting_capture(
+    pool: &Pool,
+    call_id: Uuid,
+    why: &'static str,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE voip_calls
-         SET recording_status = CASE WHEN recording_status = 'pending' THEN 'none'
+         SET recording_reason = CASE WHEN recording_status = 'pending' THEN $2
+                                     ELSE recording_reason END,
+             transcription_reason = CASE WHEN transcription_status = 'live' THEN $2
+                                         ELSE transcription_reason END,
+             recording_status = CASE WHEN recording_status = 'pending' THEN 'none'
                                      ELSE recording_status END,
              transcription_status = CASE WHEN transcription_status = 'live' THEN 'none'
                                          ELSE transcription_status END,
@@ -359,6 +367,7 @@ async fn stop_wanting_capture(pool: &Pool, call_id: Uuid) -> Result<(), sqlx::Er
          WHERE id = $1",
     )
     .bind(call_id)
+    .bind(why)
     .execute(pool)
     .await?;
     Ok(())
@@ -377,7 +386,20 @@ async fn act(
         AfterConsent::StartCapture => start_capture(pool, provider, call_id, leg, row).await,
         AfterConsent::ContinueWithoutCapture => {
             // The call is fine; only the recorder is off.
-            stop_wanting_capture(pool, call_id).await?;
+            // The gate has already been written, so the row knows which of the two it was.
+            let timed_out: bool = sqlx::query_scalar(
+                "SELECT consent_status = 'timeout' FROM voip_calls WHERE id = $1",
+            )
+            .bind(call_id)
+            .fetch_optional(pool)
+            .await?
+            .unwrap_or(false);
+            let why = if timed_out {
+                "consent_timeout"
+            } else {
+                "consent_declined"
+            };
+            stop_wanting_capture(pool, call_id, why).await?;
             Ok(())
         }
         AfterConsent::EndCall => {
@@ -431,7 +453,8 @@ async fn start_capture(
             crate::metrics::record_voip_provider_error();
             tracing::error!(%call_id, error = %e, "recording could not be started");
             sqlx::query(
-                "UPDATE voip_calls SET recording_status = 'failed', updated_at = now()
+                "UPDATE voip_calls SET recording_status = 'failed',
+                        recording_error = 'start_failed', updated_at = now()
                  WHERE id = $1",
             )
             .bind(call_id)

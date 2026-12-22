@@ -65,6 +65,10 @@ pub fn routes() -> Router<AppState> {
             post(retry_analysis),
         )
         .route(
+            "/api/business/organizations/{org_id}/voip/calls/{call_id}/transcript/retry",
+            post(retry_transcript),
+        )
+        .route(
             "/api/business/organizations/{org_id}/voip/calls/{call_id}/dtmf",
             post(send_dtmf),
         )
@@ -263,6 +267,19 @@ fn provider(state: &AppState) -> Result<&dyn crate::telephony::TelephonyProvider
         .telephony
         .as_deref()
         .ok_or_else(|| not_found("voip is not enabled"))
+}
+
+/// What this deployment can capture on a phone call at all.
+fn capture_available(state: &AppState) -> serde_json::Value {
+    let voip = state.config.voip.as_ref();
+    let provider_records = state
+        .telephony
+        .as_deref()
+        .is_some_and(|p| p.metadata().capabilities.recording);
+    json!({
+        "recording": provider_records && voip.is_some_and(|c| c.recording_enabled),
+        "transcription": voip.is_some_and(|c| c.transcription_enabled),
+    })
 }
 
 fn cfg(state: &AppState) -> Result<&crate::config::VoipConfig, Response> {
@@ -876,6 +893,25 @@ pub async fn dial(
         estimated_minutes: body.estimated_minutes.unwrap_or(10),
         attempt_key: body.attempt_key.clone(),
     };
+    // A recording that was asked for and cannot be made is refused BEFORE the phone rings.
+    // It used to be dropped without a word: the caller believed the call was recorded, and
+    // found out afterwards. Recording only — a transcript is on by default in the dialer, so
+    // refusing it would refuse ordinary calls.
+    match service::capture_reasons(cfg, &world.org, &opts).recording {
+        Some("org_disabled") => {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                "recording_unavailable_organization",
+            ))
+        }
+        Some("deployment_disabled") => {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                "recording_unavailable_deployment",
+            ))
+        }
+        _ => {}
+    }
     let intent = service::capture_intent(cfg, &world.org, &opts);
     let minutes = service::hold_minutes(opts.estimated_minutes, &world.org, cfg);
 
@@ -1367,6 +1403,52 @@ pub async fn retry_analysis(
         return Err(refuse(StatusCode::CONFLICT, "nothing_to_retry"));
     }
     Ok((StatusCode::ACCEPTED, Json(json!({ "reopened": reopened }))).into_response())
+}
+
+/// `POST …/voip/calls/{id}/transcript/retry` — rebuild a failed transcript from the recording.
+///
+/// The same people who may read the call may ask: it costs nobody anything.
+pub async fn retry_transcript(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((org_id, call_id)): Path<(Uuid, Uuid)>,
+) -> Result<Response, Response> {
+    let pool = require_pool(&state)?;
+    let role = require_role(pool, org_id, user.user_id, MEMBER).await?;
+    let is_admin = matches!(role.as_str(), "admin" | "owner");
+    let visible: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM voip_calls
+                         WHERE id = $1 AND org_id = $2 AND ($3 OR user_id = $4))",
+    )
+    .bind(call_id)
+    .bind(org_id)
+    .bind(is_admin)
+    .bind(user.user_id)
+    .fetch_one(pool)
+    .await
+    .map_err(db_err)?;
+    if !visible {
+        return Err(not_found("call not found"));
+    }
+    if state.config.deepgram_key.is_empty() {
+        return Err(refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "transcription_unavailable",
+        ));
+    }
+    let recording_id = crate::voip::capture::begin_retranscription(pool, call_id)
+        .await
+        .map_err(db_err)?
+        .map_err(|r| refuse(StatusCode::CONFLICT, r.code()))?;
+    let st = state.clone();
+    tokio::spawn(async move {
+        crate::voip::capture::retranscribe(&st, call_id, &recording_id).await;
+    });
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "status": "processing" })),
+    )
+        .into_response())
 }
 
 /// `GET …/voip/calls/{id}/recording` — a fresh, short-lived URL for a saved recording
@@ -1891,6 +1973,10 @@ pub async fn get_settings(
         "default_engine_id": s.default_engine_id,
         "require_project": s.require_project,
         "recording_retention_days": retention,
+        // What this deployment can do at all, whatever the organisation chose. Without it an
+        // admin could switch recording on, a caller could tick it, a recipient could consent
+        // to it — and nothing would be recorded.
+        "capture_available": capture_available(&state),
     }))
     .into_response())
 }
