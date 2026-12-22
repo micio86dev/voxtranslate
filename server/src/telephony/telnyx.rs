@@ -1231,7 +1231,10 @@ fn normalise(body: &[u8]) -> Result<ProviderEvent, WebhookError> {
                 p.status.as_deref(),
             ) {
                 (Some(digit), _) => ProviderEventKind::Dtmf { digit },
-                (None, Some("timeout")) => ProviderEventKind::GatherTimedOut,
+                // The documented statuses are valid, invalid, call_hangup, cancelled and
+                // cancelled_amd: waiting in vain is `invalid` with no digits. `timeout` is
+                // accepted too, in case the carrier ever says what it means.
+                (None, Some("invalid" | "timeout")) => ProviderEventKind::GatherTimedOut,
                 _ => ProviderEventKind::Unhandled {
                     raw_type: "call.gather.ended".into(),
                 },
@@ -1298,6 +1301,10 @@ fn gather_using_speak_body(
         "minimum_digits": 1,
         "maximum_digits": cfg.max_digits,
         "timeout_millis": cfg.timeout_secs.saturating_mul(1000),
+        // Asked ONCE. Left out, the carrier's default is three, so a recipient who pressed
+        // nothing (or the wrong key) heard the announcement again — over the conversation,
+        // because by then our own timeout had already settled the question and opened it.
+        "maximum_tries": 1,
     })
 }
 
@@ -3105,10 +3112,29 @@ mod tests {
             ended(json!({ "digits": "1", "status": "valid" })),
             ProviderEventKind::Dtmf { digit: '1' }
         );
+        for nobody_answered in ["invalid", "timeout"] {
+            assert_eq!(
+                ended(json!({ "digits": "", "status": nobody_answered })),
+                ProviderEventKind::GatherTimedOut
+            );
+        }
         assert_eq!(
-            ended(json!({ "digits": "", "status": "timeout" })),
-            ProviderEventKind::GatherTimedOut
+            ended(json!({ "digits": "7", "status": "invalid" })),
+            ProviderEventKind::Dtmf { digit: '7' },
+            "a wrong key is an answer"
         );
+        // And the question is only ever asked once.
+        let body = gather_using_speak_body(
+            "x",
+            "it",
+            None,
+            &GatherConfig {
+                valid_digits: "1".into(),
+                max_digits: 1,
+                timeout_secs: 20,
+            },
+        );
+        assert_eq!(body["maximum_tries"], 1);
         // Hung up, or stopped by us: not an answer to anything.
         assert!(matches!(
             ended(json!({ "digits": "", "status": "call_hangup" })),
