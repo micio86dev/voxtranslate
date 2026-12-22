@@ -1487,3 +1487,23 @@ async fn a_search_names_the_paperwork_and_the_type_survives_the_purchase() {
             .unwrap();
     assert_eq!(kind.as_deref(), Some("toll_free"));
 }
+
+#[tokio::test]
+async fn a_strangers_phone_cannot_be_put_on_our_ring_list() {
+    let srv = skip_without_db!(setup().await);
+    let http = Client::new();
+    let (org_id, number_id, jwt) = ready(&srv).await;
+    let (outsider, _) = user(&srv, "Outsider").await;
+    let r = http
+        .put(numbers_url(&srv, org_id, &format!("/{number_id}/routing")))
+        .bearer_auth(&jwt)
+        .json(&json!({
+            "ring_mode": "users", "ring_user_ids": [outsider], "no_answer_action": "refuse",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["error"], "ring_target_not_in_org");
+}

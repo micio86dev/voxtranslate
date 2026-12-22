@@ -68,6 +68,8 @@ pub async fn settle_recordings(
     for (call_id, legs, give_up) in due {
         let mut found = None;
         let mut asked = true;
+        // Down or slowing us down says nothing about the file, however long ago the call was.
+        let mut transient = false;
         for leg in &legs {
             match provider.find_recording(&LegId::new(leg.clone())).await {
                 Ok(Some(id)) => {
@@ -79,6 +81,7 @@ pub async fn settle_recordings(
                     // Not an answer: leave the call as it is and ask again next time.
                     tracing::warn!(%call_id, error = %e, "could not look for a lost recording");
                     asked = false;
+                    transient |= e.is_transient();
                 }
             }
         }
@@ -96,7 +99,7 @@ pub async fn settle_recordings(
                 .execute(pool)
                 .await?
             }
-            (None, false) if !give_up => {
+            (None, false) if transient || !give_up => {
                 // To the back of the queue, and no more questions this minute.
                 sqlx::query("UPDATE voip_calls SET updated_at = now() WHERE id = $1")
                     .bind(call_id)
@@ -200,7 +203,7 @@ pub async fn retranscribe(state: &crate::AppState, call_id: Uuid, recording_id: 
         tracing::error!(code = "voip_retranscription_failed", %call_id, error = %e,
                         "could not rebuild a transcript from its recording");
         if let Some(pool) = state.pool.as_ref() {
-            let _ = sqlx::query(
+            let marked = sqlx::query(
                 "UPDATE voip_calls SET transcription_status = 'failed',
                         transcription_reason = 'retry_failed', updated_at = now()
                   WHERE id = $1 AND transcription_status = 'live'",
@@ -208,6 +211,9 @@ pub async fn retranscribe(state: &crate::AppState, call_id: Uuid, recording_id: 
             .bind(call_id)
             .execute(pool)
             .await;
+            if let Err(e) = marked {
+                tracing::error!(%call_id, "could not record a failed rebuild: {e}");
+            }
         }
     }
 }

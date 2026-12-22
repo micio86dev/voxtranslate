@@ -336,6 +336,9 @@ fn recording_for_leg(rows: &[Value], leg: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// A code, not a sentence: the dashboard says it in the reader's language.
+const DOCUMENTS_REQUIRED: &str = "documents_required";
+
 /// `features: [{"name": "sms"}, …]` on an available number, as plain names.
 fn feature_names(item: &Value) -> Vec<String> {
     item.get("features")
@@ -1620,8 +1623,9 @@ impl TelephonyProvider for TelnyxProvider {
             }
         }
         // More recordings than we looked through: not found is not the same as not there.
-        Err(ProviderError::Unavailable {
-            detail: "recording not in the most recent pages".to_string(),
+        // Asking again will not help either, so it is not `Unavailable`.
+        Err(ProviderError::Unsupported {
+            operation: "look up a recording older than the most recent pages",
         })
     }
 
@@ -1855,7 +1859,7 @@ impl TelephonyProvider for TelnyxProvider {
                             .and_then(|t| t.as_str())
                             .is_some_and(|t| t.contains("regulatory"))
                     })
-                    .map(|name| format!("Local documentation is required for {name}."));
+                    .map(|_| DOCUMENTS_REQUIRED.to_string());
 
                 Some(NumberOffer {
                     country: item
@@ -1925,12 +1929,7 @@ impl TelephonyProvider for TelnyxProvider {
             regulatory_requirement: data
                 .get("requirements_met")
                 .and_then(|m| m.as_bool())
-                .and_then(|met| {
-                    (!met).then(|| {
-                        "Regulatory documents are required before this number can carry calls."
-                            .to_string()
-                    })
-                }),
+                .and_then(|met| (!met).then(|| DOCUMENTS_REQUIRED.to_string())),
             order: parse_order_ref(data),
         })
     }
@@ -2224,19 +2223,9 @@ impl TelephonyProvider for TelnyxProvider {
     }
 }
 
-/// Map our language code to the provider's `speak` locale.
-///
-/// Telnyx wants a BCP-47 tag with a region (`it-IT`), while the rest of the product speaks
-/// bare ISO-639-1 (`it`). Anything already regioned is passed through, and anything with no
-/// known region falls back to English — which is exactly what
-/// [`crate::voip::consent::announcement`] already did to the TEXT, so the voice and the
-/// words stay in the same language instead of speaking Italian words with a Chinese voice.
-pub fn speak_language(lang: &str) -> String {
-    let l = lang.trim();
-    if l.contains('-') {
-        return l.to_string();
-    }
-    match l.to_lowercase().as_str() {
+/// The provider's `speak` locale for a language, or `None` when it has no voice for it.
+fn voice_locale(lang: &str) -> Option<&'static str> {
+    Some(match lang.trim().to_lowercase().as_str() {
         "ar" => "ar-SA",
         "bg" => "bg-BG",
         "ca" => "ca-ES",
@@ -2272,9 +2261,30 @@ pub fn speak_language(lang: &str) -> String {
         "uk" => "uk-UA",
         "vi" => "vi-VN",
         "zh" => "zh-CN",
-        _ => "en-US",
+        _ => return None,
+    })
+}
+
+/// Whether the carrier can say something in `lang` with a voice that speaks it.
+///
+/// [`crate::voip::consent`] asks BEFORE choosing the words. A notice we have in Bengali, read
+/// out by an American voice, is a notice nobody understood — and consent to it is worth
+/// nothing. Those are spoken in English instead, and recorded as having fallen back.
+pub fn has_voice(lang: &str) -> bool {
+    voice_locale(lang).is_some()
+}
+
+/// Map our language code to the provider's `speak` locale.
+///
+/// Telnyx wants a BCP-47 tag with a region (`it-IT`), while the rest of the product speaks
+/// bare ISO-639-1 (`it`). Anything already regioned is passed through; a language with no
+/// voice gets the English one, which matches the English words chosen for it.
+pub fn speak_language(lang: &str) -> String {
+    let l = lang.trim();
+    if l.contains('-') {
+        return l.to_string();
     }
-    .to_string()
+    voice_locale(l).unwrap_or("en-US").to_string()
 }
 
 #[cfg(test)]

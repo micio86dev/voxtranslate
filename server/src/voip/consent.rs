@@ -341,6 +341,17 @@ fn lookup(language: &str, key: &str) -> Option<&'static str> {
         .map(String::as_str)
 }
 
+/// The language a recipient will actually hear, and whether it is a fallback. We need both the
+/// reviewed words and a voice that can say them; without either it is English, and said so.
+fn spoken(language: &str) -> (String, bool) {
+    let lang = base_language(language);
+    if speaks(&lang) && crate::telephony::telnyx::has_voice(&lang) {
+        (lang, false)
+    } else {
+        ("en".to_string(), true)
+    }
+}
+
 /// What a caller hears before the tone, in their own language (spec 0118).
 ///
 /// The same table, the same fallback and the same `fell_back` signal as
@@ -353,8 +364,7 @@ fn lookup(language: &str, key: &str) -> Option<&'static str> {
 /// `voip_calls.target_language`. A missed call is one nobody PICKED UP, which is a
 /// different thing from one where nobody was identified.
 pub fn voicemail_prompt(language: &str) -> (String, bool) {
-    let lang = base_language(language);
-    let fell_back = !speaks(&lang);
+    let (lang, fell_back) = spoken(language);
     let text = lookup(&lang, "voicemail")
         .or_else(|| lookup("en", "voicemail"))
         .unwrap_or_default()
@@ -373,8 +383,7 @@ pub fn voicemail_prompt(language: &str) -> (String, bool) {
 /// is a compliance fact, not a cosmetic one. It must reach the audit log.
 pub fn announcement(disclosure: &Disclosure, refused: RefusedAction) -> Option<Announcement> {
     let body_key = disclosure.body?.key();
-    let lang = base_language(&disclosure.language);
-    let fell_back = !speaks(&lang);
+    let (lang, fell_back) = spoken(&disclosure.language);
     let pick = |key: &str| -> String {
         lookup(&lang, key)
             .or_else(|| lookup("en", key))
@@ -459,6 +468,16 @@ mod tests {
     }
 
     // ---- the announcement says what is true, and only that (R21) --------------
+
+    #[test]
+    fn words_nobody_can_pronounce_are_not_spoken() {
+        // We have Bengali copy, and the carrier has no Bengali voice.
+        assert!(speaks("bn"));
+        let (text, fell_back) = voicemail_prompt("bn");
+        assert!(fell_back);
+        assert_eq!(text, voicemail_prompt("en").0);
+        assert!(!voicemail_prompt("it").1);
+    }
 
     #[test]
     fn the_announcement_names_exactly_what_is_enabled() {
@@ -910,9 +929,17 @@ mod voicemail_tests {
         // The all-or-nothing rule, asserted rather than trusted: a language that can be
         // told it is being recorded must also be able to be asked for a message.
         for lang in table().keys() {
-            let (text, fell_back) = voicemail_prompt(lang);
-            assert!(!fell_back, "{lang} fell back");
-            assert!(!text.trim().is_empty(), "{lang} is blank");
+            assert!(
+                lookup(lang, "voicemail").is_some_and(|t| !t.trim().is_empty()),
+                "{lang} has no words for it"
+            );
+            // Spoken in it exactly when the carrier has a voice for it.
+            let (_, fell_back) = voicemail_prompt(lang);
+            assert_eq!(
+                fell_back,
+                !crate::telephony::telnyx::has_voice(lang),
+                "{lang}"
+            );
         }
     }
 }
