@@ -30,11 +30,11 @@ Mode 1 — a VoxTranslate user in the browser calls a telephone number.
 | 6 | Translated text → speech (TTS) | depends on tier — see §3 | **outside the EU on every tier** | §3 |
 | 7 | Translated audio → recipient | VoxTranslate → **Telnyx** | EU → EU | bidirectional RTP on the same leg |
 | 8 | Transcript rows, call metadata, credits | VoxTranslate | EU — Supabase `eu-west-1`, Ireland | `docs/gdpr-readiness-2026-09.md` §1 |
-| 9 | Recording object (if enabled) | Telnyx only; we keep its id and mint a link valid about 10 minutes per play | EU | Telnyx EU storage |
+| 9 | Recording object (if enabled) | Telnyx only; we keep its id and mint a link valid about 10 minutes per play | **unverified** | Storage country not confirmed by Telnyx; do not claim EU |
 | 10 | AI summary / sentiment (if enabled) | **Groq** | **United States** | `server/src/ai/` |
 | 11 | Logs and metrics | Better Stack | EU ingest endpoint — **unverified**, see §6 | `docs/gdpr-readiness-2026-09.md` §5 |
 
-Steps 4–6 and 10 are the transfers. Everything else stays in the EU.
+Steps 4–6 and 10 are the transfers. Step 9 is unverified. Everything else stays in the EU.
 
 ## 3. Processing region by translation tier
 
