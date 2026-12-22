@@ -20,7 +20,8 @@ statement from two sides:
 margin = markup / (1 + markup)          markup = margin / (1 - margin)
 ```
 
-So the house default of **25% markup IS a 20% gross margin**. Nothing was reinvented for
+So the house default of **25% markup IS a 20% gross margin**. Telephone numbers follow it too:
+`VOIP_NUMBER_MARKUP_PERCENT` defaults to 25. Nothing was reinvented for
 VoIP; a guard was put over the existing convention, expressed in the units the business
 actually reasons in.
 

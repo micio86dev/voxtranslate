@@ -293,7 +293,8 @@ pub struct VoipConfig {
     /// A MARKUP, not a margin, and deliberately a different policy from the per-minute
     /// floor above: a number is a bill we receive and pass on, with nothing metered and
     /// nothing estimated. See `voip::pricing::NumberMarkupPolicy` and
-    /// `docs/voip-billing.md` §1 for why keeping the two apart matters.
+    /// `docs/voip-billing.md` §1 for why keeping the two apart matters. The default is 25%,
+    /// which IS a 20% gross margin: nothing we sell earns less than that.
     pub number_markup: f64,
     /// How long a number whose renewal could not be paid survives before a human decides
     /// (`VOIP_NUMBER_GRACE_DAYS`). Suspension is reversible; release is not.
@@ -491,7 +492,7 @@ impl VoipConfig {
             inbound_enabled: env_flag("VOIP_INBOUND_ENABLED"),
             inbound_cost_per_minute: parse_or("VOIP_INBOUND_COST_PER_MINUTE", 0.0f64),
             ring_seconds_default: parse_or("VOIP_RING_SECONDS_DEFAULT", 25i32),
-            number_markup: parse_or("VOIP_NUMBER_MARKUP_PERCENT", 20.0f64) / 100.0,
+            number_markup: parse_or("VOIP_NUMBER_MARKUP_PERCENT", 25.0f64) / 100.0,
             number_grace_days: parse_or("VOIP_NUMBER_GRACE_DAYS", 7i64),
             regulatory_reconcile: env_flag_or("VOIP_REGULATORY_RECONCILE", true),
             max_destination_rate: parse_or("VOIP_MAX_DESTINATION_RATE", 1.0f64),
@@ -555,7 +556,7 @@ impl VoipConfig {
             inbound_enabled: true,
             inbound_cost_per_minute: 0.004,
             ring_seconds_default: 25,
-            number_markup: 0.20,
+            number_markup: 0.25,
             number_grace_days: 7,
             regulatory_reconcile: true,
             max_destination_rate: 1.0,

@@ -730,6 +730,40 @@ pub fn margin_policy(cfg: &VoipConfig) -> Result<MarginPolicy, pricing::PricingE
     )
 }
 
+/// The public part of a call's price, for `GET /api/engines` and the marketing site: every
+/// line that does not depend on the destination. Customer prices from the policy a call is
+/// quoted with, never costs. `None` if the margin configuration is unusable.
+pub fn public_prices(
+    cfg: &VoipConfig,
+    engines: &crate::engine::EngineRegistry,
+) -> Option<serde_json::Value> {
+    use rust_decimal::prelude::ToPrimitive;
+    let policy = margin_policy(cfg).ok()?;
+    let price = |cost: Decimal| policy.price_per_minute(cost).ok()?.to_f64();
+    let tiers: Vec<serde_json::Value> = engines
+        .list()
+        .map(|e| e.metadata())
+        // Only what `for_phone` accepts: a tier that runs in the browser has no phone price.
+        .filter(|m| !m.capabilities.client_direct)
+        .filter_map(|m| {
+            let both_ways = pricing::usd_from_config(m.cost_per_minute) * Decimal::TWO;
+            Some(serde_json::json!({
+                "id": m.id,
+                "display_name": m.display_name,
+                "translation_per_minute": price(both_ways)?,
+            }))
+        })
+        .collect();
+    Some(serde_json::json!({
+        "tiers": tiers,
+        "line_per_minute": price(pricing::usd_from_config(cfg.media_streaming_cost_per_minute))?,
+        "recording_per_minute": price(
+            pricing::usd_from_config(cfg.recording_cost_per_minute)
+                + pricing::usd_from_config(cfg.storage_cost_per_minute),
+        )?,
+    }))
+}
+
 /// Price a call without placing it.
 #[allow(clippy::too_many_arguments)]
 pub fn build_quote(
