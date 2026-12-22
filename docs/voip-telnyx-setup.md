@@ -353,3 +353,16 @@ matched to a call: `provider`, `provider_region`, `provider_leg_ids`, `answered_
 `sip_code`, `billed_sec` and `provider_cost_reason`. These are facts about the call, shown to every
 member. Our own cost and margin are NOT in the payload (spec 0112 R6): the page says only whether
 the carrier's rating is final, or why it is not yet (`provider_cost_not_exposed`).
+
+## Compliance and go-live checklist
+
+Contractual and account-side items that code cannot do for you:
+
+- [ ] Telnyx **DPA** signed for the account that carries production traffic.
+- [ ] Data residency confirmed: Telnyx region used for media and recordings (EU/Frankfurt), and where call detail records are stored.
+- [ ] `VOIP_RECORDING_ENABLED` set deliberately in production (default is off; recording stays off per call until the org opts in and the recipient consents).
+- [ ] Caller ID: the default line shown on the Numbers page matches the number verified at Telnyx.
+- [ ] Balance alert configured at Telnyx (a dry balance fails calls at the carrier, not in our UI).
+- [ ] After the first real call, read the usage probe log lines to learn the per-call cost shape before enabling the cost reconciler.
+
+Known gaps, stated rather than hidden: forwarding on no-answer is configurable but not executed (the caller is released and the call is listed as missed); summary and sentiment are still one toggle (`ai_analysis_enabled`); stuck-state alerts are logged by the sweeps but not paged.
