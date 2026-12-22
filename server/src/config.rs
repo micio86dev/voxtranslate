@@ -279,6 +279,10 @@ pub struct VoipConfig {
     /// Off by default: inbound changes what a telephone number DOES, and a deployment
     /// should opt into that deliberately rather than discover it when one rings.
     pub inbound_enabled: bool,
+    /// What the carrier charges US per minute when somebody calls one of our numbers. Not in
+    /// the rate deck, which prices calls going out. Zero = unknown, and no number can be
+    /// switched on until it is set: a call nobody priced is a call given away.
+    pub inbound_cost_per_minute: f64,
     /// How long to ring before nobody answering becomes a decision
     /// (`VOIP_RING_SECONDS_DEFAULT`). Long enough not to clip somebody walking to their
     /// desk, short enough not to feel broken.
@@ -485,6 +489,7 @@ impl VoipConfig {
                 / 100.0,
             cost_safety_buffer: parse_or("VOIP_COST_SAFETY_BUFFER_PERCENT", 10.0f64) / 100.0,
             inbound_enabled: env_flag("VOIP_INBOUND_ENABLED"),
+            inbound_cost_per_minute: parse_or("VOIP_INBOUND_COST_PER_MINUTE", 0.0f64),
             ring_seconds_default: parse_or("VOIP_RING_SECONDS_DEFAULT", 25i32),
             number_markup: parse_or("VOIP_NUMBER_MARKUP_PERCENT", 20.0f64) / 100.0,
             number_grace_days: parse_or("VOIP_NUMBER_GRACE_DAYS", 7i64),
@@ -548,6 +553,7 @@ impl VoipConfig {
             // refused every call would make every one of those tests pass for the wrong
             // reason.
             inbound_enabled: true,
+            inbound_cost_per_minute: 0.004,
             ring_seconds_default: 25,
             number_markup: 0.20,
             number_grace_days: 7,

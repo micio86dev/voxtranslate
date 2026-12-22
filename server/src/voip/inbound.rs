@@ -59,6 +59,10 @@ pub struct Ring {
     pub no_answer_action: String,
     pub forward_to: Option<String>,
     pub stranger_language: Option<String>,
+    pub project_id: Option<Uuid>,
+    pub record: bool,
+    pub transcribe: bool,
+    pub consent_policy: String,
 }
 
 /// The number that was rung, and the organisation behind it.
@@ -111,7 +115,18 @@ pub struct RoutingRow {
     pub no_answer_action: String,
     pub forward_to: Option<String>,
     pub stranger_language: Option<String>,
+    /// Where calls to this number are filed.
+    pub project_id: Option<Uuid>,
+    pub record: bool,
+    pub transcribe: bool,
+    /// `notice_only` | `press_key`: how the caller is asked, when anything is kept.
+    pub consent_policy: String,
 }
+
+/// The columns of [`RoutingRow`], so every reader selects the same ones.
+pub const ROUTING_COLUMNS: &str = "ring_mode, ring_user_ids, ring_team_id, ring_seconds, \
+     no_answer_action, forward_to, stranger_language, project_id, record, transcribe, \
+     consent_policy";
 
 impl RoutingRow {
     /// What happens to a number nobody has configured: ring the owners, and take a
@@ -126,6 +141,10 @@ impl RoutingRow {
             no_answer_action: "voicemail".into(),
             forward_to: None,
             stranger_language: None,
+            project_id: None,
+            record: false,
+            transcribe: false,
+            consent_policy: "press_key".into(),
         }
     }
 }
@@ -143,11 +162,9 @@ pub async fn resolve_ring(
     org_id: Uuid,
     default_seconds: i32,
 ) -> Result<Ring, sqlx::Error> {
-    let row: Option<RoutingRow> = sqlx::query_as(
-        "SELECT ring_mode, ring_user_ids, ring_team_id, ring_seconds, no_answer_action,
-                    forward_to, stranger_language
-               FROM voip_number_routing WHERE number_id = $1",
-    )
+    let row: Option<RoutingRow> = sqlx::query_as(&format!(
+        "SELECT {ROUTING_COLUMNS} FROM voip_number_routing WHERE number_id = $1"
+    ))
     .bind(number_id)
     .fetch_optional(pool)
     .await?;
@@ -186,6 +203,10 @@ pub async fn resolve_ring(
         no_answer_action: row.no_answer_action,
         forward_to: row.forward_to,
         stranger_language: row.stranger_language,
+        project_id: row.project_id,
+        record: row.record,
+        transcribe: row.transcribe,
+        consent_policy: row.consent_policy,
     })
 }
 
@@ -234,7 +255,7 @@ pub async fn ring_users(
     state: &crate::AppState,
     pool: &crate::db::Pool,
     user_ids: &[Uuid],
-    room: &str,
+    call: (Uuid, Uuid),
     caller: &str,
     on_number: &str,
 ) {
@@ -252,7 +273,8 @@ pub async fn ring_users(
             &lang,
             &title,
             &body,
-            serde_json::json!({ "room_code": room, "kind": "voip_inbound" }),
+            // The call, not its room: walking into the room does not pick up the line.
+            serde_json::json!({ "org_id": call.0, "call_id": call.1, "kind": "voip_inbound" }),
         )
         .await;
     }
@@ -349,15 +371,8 @@ pub async fn sweep_unanswered(
                 let _ = provider.stop_recording(&leg_id).await;
                 let _ = provider.hangup(&leg_id).await;
             }
-            sqlx::query(
-                "UPDATE voip_calls
-                    SET status = 'completed', ended_at = COALESCE(ended_at, now()),
-                        ring_deadline_at = NULL
-                  WHERE id = $1",
-            )
-            .bind(call_id)
-            .execute(pool)
-            .await?;
+            // The recorder has been told to stop, and the file arrives by its own webhook.
+            crate::voip::webhook::complete_and_settle(pool, call_id).await?;
             session::reclaim(state, call_id);
             closed += 1;
             tracing::info!(call = %call_id, "voicemail closed");
@@ -406,7 +421,20 @@ pub async fn sweep_unanswered(
             .await?;
         }
         let capture_allowed = org_allows_recording && deployment_allows_recording;
-        let leaves_a_message = action.as_deref() == Some("voicemail") && capture_allowed;
+        let mut leaves_a_message = action.as_deref() == Some("voicemail") && capture_allowed;
+        if leaves_a_message {
+            // A message is minutes of the carrier's line and a recording: held for like a call.
+            let paid = match state.config.voip.as_ref() {
+                Some(cfg) => hold_for(pool, cfg, call_id, None, None, true, VOICEMAIL_MINUTES)
+                    .await?
+                    .is_some(),
+                None => false,
+            };
+            if !paid {
+                tracing::warn!(call = %call_id, "no credits for a message: hanging up instead");
+                leaves_a_message = false;
+            }
+        }
         if action.as_deref() == Some("voicemail") && !capture_allowed {
             // An operator who configured voicemail and never sees one needs to be told
             // which of the two switches is off, or they will debug the router for a day.
@@ -417,6 +445,7 @@ pub async fn sweep_unanswered(
                 "voicemail is routed but recording is disabled: hanging up instead"
             );
         }
+        let mut message_failed = false;
         for leg in &legs {
             let leg_id = crate::telephony::LegId::new(leg.clone());
             if leaves_a_message {
@@ -442,7 +471,7 @@ pub async fn sweep_unanswered(
                         "voicemail prompt fell back to English"
                     );
                 }
-                let _ = provider
+                let told = provider
                     .play(
                         &leg_id,
                         crate::telephony::PlayRequest::Speak {
@@ -452,27 +481,41 @@ pub async fn sweep_unanswered(
                         },
                     )
                     .await;
-                let _ = provider
-                    .start_recording(
-                        &leg_id,
-                        crate::telephony::RecordingConfig {
-                            dual_channel: false,
-                            beep: true,
-                        },
-                    )
-                    .await;
+                // Nobody is recorded who was not told. No notice, no message: the line is
+                // closed instead.
+                let recording = match told {
+                    Ok(()) => {
+                        provider
+                            .start_recording(
+                                &leg_id,
+                                crate::telephony::RecordingConfig {
+                                    dual_channel: false,
+                                    beep: true,
+                                },
+                            )
+                            .await
+                    }
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = recording {
+                    crate::metrics::record_voip_provider_error();
+                    tracing::error!(call = %call_id, error = %e, "could not take a message: hanging up");
+                    let _ = provider.hangup(&leg_id).await;
+                    message_failed = true;
+                }
             } else {
                 let _ = provider.hangup(&leg_id).await;
             }
         }
 
-        if leaves_a_message {
+        if leaves_a_message && !message_failed {
             // Still live, deliberately: the caller is speaking. A second deadline closes it,
             // and the recording lands through the ordinary `RecordingSaved` webhook that
             // already attaches a recording to its call.
             sqlx::query(
                 "UPDATE voip_calls
                     SET status = 'answered', recording_status = 'pending',
+                        answered_at = COALESCE(answered_at, now()),
                         ring_deadline_at = now() + make_interval(secs => $2::int)
                   WHERE id = $1",
             )
@@ -482,14 +525,17 @@ pub async fn sweep_unanswered(
             .await?;
             tracing::info!(call = %call_id, "inbound call unanswered: taking a message");
         } else {
-            sqlx::query(
-                "UPDATE voip_calls
-                    SET status = 'completed', ended_at = COALESCE(ended_at, now())
-                  WHERE id = $1",
-            )
-            .bind(call_id)
-            .execute(pool)
-            .await?;
+            if message_failed {
+                sqlx::query(
+                    "UPDATE voip_calls SET recording_status = 'failed',
+                            recording_error = 'start_failed' WHERE id = $1",
+                )
+                .bind(call_id)
+                .execute(pool)
+                .await?;
+            }
+            // Settled as well as closed: a hold taken for a message must be handed back.
+            crate::voip::webhook::complete_and_settle(pool, call_id).await?;
             session::reclaim(state, call_id);
             tracing::info!(call = %call_id, "inbound call missed: nobody answered in time");
         }
@@ -498,9 +544,80 @@ pub async fn sweep_unanswered(
     Ok(closed)
 }
 
+/// Price a call that came IN and hold the credits for it. `None` = the organisation cannot pay.
+///
+/// Same floor, same multiplier and same settlement as a call going out; only the carrier's
+/// price differs. `engine` is absent for a voicemail, which translates nothing.
+pub async fn hold_for(
+    pool: &crate::db::Pool,
+    cfg: &crate::config::VoipConfig,
+    call_id: Uuid,
+    actor: Option<Uuid>,
+    engine: Option<&crate::engine::EngineMetadata>,
+    recording: bool,
+    minutes: i32,
+) -> Result<Option<i32>, sqlx::Error> {
+    use crate::voip::{cost, pricing, reservation, service};
+    let usd = pricing::usd_from_config;
+    let zero = rust_decimal::Decimal::ZERO;
+    let provider_cost = pricing::ProviderCost {
+        telephony: usd(cfg.inbound_cost_per_minute),
+        translation: engine.map_or(zero, |e| {
+            usd(e.cost_per_minute) * rust_decimal::Decimal::TWO
+        }),
+        media_streaming: engine.map_or(zero, |_| usd(cfg.media_streaming_cost_per_minute)),
+        recording: if recording {
+            usd(cfg.recording_cost_per_minute)
+        } else {
+            zero
+        },
+        storage: if recording {
+            usd(cfg.storage_cost_per_minute)
+        } else {
+            zero
+        },
+        ancillary: zero,
+    };
+    let quoted = service::margin_policy(cfg)
+        .and_then(|p| pricing::quote(&p, provider_cost.clone(), minutes));
+    let quote = match quoted {
+        Ok(q) => q,
+        Err(e) => {
+            tracing::error!(code = e.code(), "inbound call could not be priced");
+            return Ok(None);
+        }
+    };
+    let (org_id, session_id): (Uuid, Uuid) = sqlx::query_as(
+        "UPDATE voip_calls SET quoted_price_per_min = $2, provider_cost_quote = $3,
+                reserved_credits = $4 WHERE id = $1 RETURNING org_id, session_id",
+    )
+    .bind(call_id)
+    .bind(quote.price_per_minute)
+    .bind(cost::cost_quote(&provider_cost))
+    .bind(quote.reserve_credits)
+    .fetch_one(pool)
+    .await?;
+    Ok(
+        match reservation::reserve(
+            pool,
+            org_id,
+            call_id,
+            session_id,
+            actor,
+            quote.reserve_credits,
+        )
+        .await?
+        {
+            reservation::ReserveOutcome::Held(_) => Some(quote.reserve_credits),
+            reservation::ReserveOutcome::Insufficient { .. } => None,
+        },
+    )
+}
+
 /// How long a caller may speak before the line is closed. Long enough for a real message,
 /// short enough that a forgotten handset does not bill for an hour.
 const VOICEMAIL_SECONDS: i32 = 120;
+const VOICEMAIL_MINUTES: i32 = 2;
 
 /// How long to ring, clamped to what the schema allows.
 pub fn ring_deadline(seconds: i32) -> chrono::DateTime<Utc> {
@@ -636,6 +753,30 @@ pub async fn admit(
     let session_id = peer.session_id;
     let guard = session::PeerGuard::new(&state.rooms, &peer);
 
+    // What this call may keep: the number asks, the organisation and the deployment allow. The
+    // same intersection an outbound call obeys.
+    let org = crate::voip::service::load_org_settings(pool, number.org_id)
+        .await
+        .map_err(|e| {
+            tracing::error!("inbound organisation settings lookup failed: {e}");
+            Refusal::UnknownNumber
+        })?;
+    let record = ring.record && org.recording_enabled && cfg.recording_enabled;
+    let transcribe = ring.transcribe && org.transcription_enabled && cfg.transcription_enabled;
+    let policy = crate::voip::consent::ConsentPolicy::parse(&ring.consent_policy);
+    let gated = crate::voip::consent::plan(
+        policy,
+        crate::voip::consent::CaptureIntent {
+            recording: record,
+            transcription: transcribe,
+            ai_analysis: false,
+        },
+        true,
+        &language,
+    )
+    .gate
+    .is_some();
+
     let deadline = ring_deadline(ring.seconds);
     let pseudonym = from.pseudonym(&cfg.pseudonym_key);
 
@@ -649,11 +790,13 @@ pub async fn admit(
 
     let created: Result<Uuid, sqlx::Error> = async {
         sqlx::query(
-            "INSERT INTO call_sessions (id, room, org_id, kind) VALUES ($1, $2, $3, 'phone')",
+            "INSERT INTO call_sessions (id, room, org_id, kind, project_id)
+             VALUES ($1, $2, $3, 'phone', $4)",
         )
         .bind(session_id)
         .bind(&room)
         .bind(number.org_id)
+        .bind(ring.project_id)
         .execute(&mut *tx)
         .await?;
 
@@ -663,9 +806,12 @@ pub async fn admit(
                  caller_e164, recipient_e164, recipient_pseudonym, recipient_country,
                  source_language, target_language, engine_id, status, consent_policy,
                  consent_status, provider_leg_ids, contact_id, inbound_number_id,
-                 rang_user_ids, ring_deadline_at)
+                 rang_user_ids, ring_deadline_at, project_id, recording_status,
+                 transcription_status, recording_reason, transcription_reason)
              VALUES ($1, $2, NULL, $3, $4, 'inbound', $5, $6, $7, $8, $9, $9, $10,
-                     'ringing', 'notice_only', 'not_required', ARRAY[$11], $12, $13, $14, $15)
+                     'ringing', $16, $17, ARRAY[$11], $12, $13, $14, $15, $18, $19, $20,
+                     CASE WHEN $19 = 'none' THEN 'not_requested' END,
+                     CASE WHEN $20 = 'none' THEN 'not_requested' END)
              RETURNING id",
         )
         .bind(session_id)
@@ -686,6 +832,11 @@ pub async fn admit(
         .bind(number.number_id)
         .bind(&ring.user_ids)
         .bind(deadline)
+        .bind(policy.as_str())
+        .bind(if gated { "pending" } else { "not_required" })
+        .bind(ring.project_id)
+        .bind(if record { "pending" } else { "none" })
+        .bind(if transcribe { "live" } else { "none" })
         .fetch_one(&mut *tx)
         .await
     }
@@ -730,7 +881,7 @@ pub async fn admit(
             state,
             pool,
             &ring.user_ids,
-            &room,
+            (number.org_id, call_id),
             contact_name.as_deref().unwrap_or(&from.masked()),
             &number.e164,
         )

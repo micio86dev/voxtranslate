@@ -82,6 +82,19 @@ impl LiveCalls {
         Self::default()
     }
 
+    /// Who picked up speaks this: the caller is translated into it from now on. A call that came
+    /// in is parked before anybody has answered, so it cannot be known earlier.
+    pub fn set_operator_language(&self, call_id: Uuid, language: &str) {
+        if let Some(leg) = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(&call_id)
+        {
+            leg.operator_language = Some(language.to_string());
+        }
+    }
+
     /// Park a leg. Replacing an existing entry for the same call is deliberate: a
     /// reconnect after a media drop re-parks, and the stale receiver should go.
     pub fn park(&self, leg: PendingLeg) {

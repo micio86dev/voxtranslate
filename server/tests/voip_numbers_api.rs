@@ -997,7 +997,31 @@ async fn a_forward_with_nowhere_to_forward_to_is_refused_at_configuration_time()
         .send()
         .await
         .unwrap();
-    assert_eq!(ok.status(), 204);
+    // Well formed, and still not on offer: nothing executes it. A number that already says
+    // forward keeps it and can still be saved.
+    assert_eq!(ok.status(), 409);
+    let body: Value = ok.json().await.unwrap();
+    assert_eq!(body["error"], "forward_not_supported");
+    sqlx::query(
+        "INSERT INTO voip_number_routing (number_id, org_id, no_answer_action, forward_to)
+         VALUES ($1, $2, 'forward', '+390698765432')",
+    )
+    .bind(number_id)
+    .bind(org_id)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+    let kept = http
+        .put(numbers_url(&srv, org_id, &path))
+        .bearer_auth(&jwt)
+        .json(&json!({
+            "ring_mode": "owners", "no_answer_action": "forward",
+            "forward_to": "+390698765432", "ring_seconds": 40,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(kept.status(), 204);
 }
 
 #[tokio::test]

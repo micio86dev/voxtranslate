@@ -808,6 +808,87 @@ pub async fn set_renewal(
     Ok(Json(json!({ "cancel_at_period_end": body.cancel, "ends_at": ends_at })).into_response())
 }
 
+/// Forwarding is not executed, so it may no longer be CHOSEN. A number that already says so
+/// keeps it, and can still be saved, until somebody changes it.
+///
+/// What is missing: the carrier adapter has no way to bridge two legs, and the second leg
+/// would cost money that no hold covers.
+async fn refuse_new_forward(
+    pool: &crate::db::Pool,
+    current: &'static str,
+    number_id: Uuid,
+) -> Result<(), Response> {
+    let now: Option<String> = sqlx::query_scalar(current)
+        .bind(number_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(db_err)?;
+    if now.as_deref() == Some("forward") {
+        return Ok(());
+    }
+    Err(refuse(StatusCode::CONFLICT, "forward_not_supported"))
+}
+
+/// Why no number here can take calls yet, or `None` when they can.
+pub fn inbound_blocker(state: &AppState) -> Option<&'static str> {
+    match state.config.voip.as_ref() {
+        Some(c) if !c.inbound_enabled => Some("inbound_unavailable"),
+        Some(c) if c.inbound_cost_per_minute <= 0.0 => Some("inbound_price_missing"),
+        Some(_) => None,
+        None => Some("inbound_unavailable"),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InboundBody {
+    enabled: bool,
+}
+
+/// `PUT …/voip/numbers/{id}/inbound` (admin+) — take calls on this number, or stop.
+pub async fn set_inbound(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((org_id, number_id)): Path<(Uuid, Uuid)>,
+    Json(body): Json<InboundBody>,
+) -> Result<Response, Response> {
+    let pool = require_pool(&state)?;
+    require_role(pool, org_id, user.user_id, ADMIN).await?;
+    if body.enabled {
+        if let Some(why) = inbound_blocker(&state) {
+            return Err(refuse(StatusCode::CONFLICT, why));
+        }
+    }
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM voip_numbers WHERE id = $1 AND org_id = $2")
+            .bind(number_id)
+            .bind(org_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(db_err)?;
+    match status.as_deref() {
+        None => return Err(not_found("number not found")),
+        Some("active") => {}
+        Some(_) if body.enabled => return Err(refuse(StatusCode::CONFLICT, "number_not_active")),
+        Some(_) => {}
+    }
+    sqlx::query("UPDATE voip_numbers SET inbound_enabled = $2, updated_at = now() WHERE id = $1")
+        .bind(number_id)
+        .bind(body.enabled)
+        .execute(pool)
+        .await
+        .map_err(db_err)?;
+    log_audit_event(
+        pool,
+        org_id,
+        user.user_id,
+        "voip.number.inbound_changed",
+        "voip_number",
+        number_id,
+        json!({ "enabled": body.enabled }),
+    );
+    Ok(Json(json!({ "inbound_enabled": body.enabled })).into_response())
+}
+
 #[derive(Debug, Deserialize)]
 pub struct RoutingBody {
     /// `owners` | `users` | `team`.
@@ -824,6 +905,14 @@ pub struct RoutingBody {
     forward_to: Option<String>,
     #[serde(default)]
     stranger_language: Option<String>,
+    #[serde(default)]
+    project_id: Option<Uuid>,
+    #[serde(default)]
+    record: bool,
+    #[serde(default)]
+    transcribe: bool,
+    #[serde(default)]
+    consent_policy: Option<String>,
 }
 
 /// `GET …/voip/numbers/{id}/routing` — what happens when somebody calls this number.
@@ -846,11 +935,10 @@ pub async fn get_routing(
         return Err(not_found("number not found"));
     }
 
-    let row: Option<crate::voip::inbound::RoutingRow> = sqlx::query_as(
-        "SELECT ring_mode, ring_user_ids, ring_team_id, ring_seconds, no_answer_action,
-                forward_to, stranger_language
-           FROM voip_number_routing WHERE number_id = $1",
-    )
+    let row: Option<crate::voip::inbound::RoutingRow> = sqlx::query_as(&format!(
+        "SELECT {} FROM voip_number_routing WHERE number_id = $1",
+        crate::voip::inbound::ROUTING_COLUMNS
+    ))
     .bind(number_id)
     .fetch_optional(pool)
     .await
@@ -917,12 +1005,38 @@ pub async fn put_routing(
     if owns.is_none() {
         return Err(not_found("number not found"));
     }
+    if body.no_answer_action == "forward" {
+        refuse_new_forward(
+            pool,
+            "SELECT no_answer_action FROM voip_number_routing WHERE number_id = $1",
+            number_id,
+        )
+        .await?;
+    }
+    let consent = body.consent_policy.as_deref().unwrap_or("press_key");
+    if !matches!(consent, "notice_only" | "press_key") {
+        return Err(refuse(StatusCode::BAD_REQUEST, "invalid_consent_policy"));
+    }
+    if let Some(project) = body.project_id {
+        let ours: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM projects WHERE id = $1 AND org_id = $2)",
+        )
+        .bind(project)
+        .bind(org_id)
+        .fetch_one(pool)
+        .await
+        .map_err(db_err)?;
+        if !ours {
+            return Err(refuse(StatusCode::BAD_REQUEST, "project_not_in_org"));
+        }
+    }
 
     sqlx::query(
         "INSERT INTO voip_number_routing
             (number_id, org_id, ring_mode, ring_user_ids, ring_team_id, ring_seconds,
-             no_answer_action, forward_to, stranger_language)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             no_answer_action, forward_to, stranger_language, project_id, record, transcribe,
+             consent_policy)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
          ON CONFLICT (number_id) DO UPDATE SET
             ring_mode = EXCLUDED.ring_mode,
             ring_user_ids = EXCLUDED.ring_user_ids,
@@ -931,6 +1045,10 @@ pub async fn put_routing(
             no_answer_action = EXCLUDED.no_answer_action,
             forward_to = EXCLUDED.forward_to,
             stranger_language = EXCLUDED.stranger_language,
+            project_id = EXCLUDED.project_id,
+            record = EXCLUDED.record,
+            transcribe = EXCLUDED.transcribe,
+            consent_policy = EXCLUDED.consent_policy,
             updated_at = now()",
     )
     .bind(number_id)
@@ -942,6 +1060,10 @@ pub async fn put_routing(
     .bind(&body.no_answer_action)
     .bind(forward_to.as_deref())
     .bind(body.stranger_language.as_deref())
+    .bind(body.project_id)
+    .bind(body.record)
+    .bind(body.transcribe)
+    .bind(consent)
     .execute(pool)
     .await
     .map_err(db_err)?;
@@ -1051,6 +1173,14 @@ pub async fn put_hours(
             .map_err(db_err)?;
     if owns.is_none() {
         return Err(not_found("number not found"));
+    }
+    if body.closed_action == "forward" {
+        refuse_new_forward(
+            pool,
+            "SELECT closed_action FROM voip_business_hours WHERE number_id = $1",
+            number_id,
+        )
+        .await?;
     }
 
     // Padded to seven days with "closed". A short week is stored as what it means rather

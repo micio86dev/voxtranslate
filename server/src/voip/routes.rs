@@ -114,6 +114,14 @@ pub fn routes() -> Router<AppState> {
             get(number_mgmt::get_routing).put(number_mgmt::put_routing),
         )
         .route(
+            "/api/business/organizations/{org_id}/voip/numbers/{number_id}/inbound",
+            axum::routing::put(crate::voip::numbers::set_inbound),
+        )
+        .route(
+            "/api/business/organizations/{org_id}/voip/incoming",
+            get(incoming),
+        )
+        .route(
             "/api/business/organizations/{org_id}/voip/numbers/{number_id}/hours",
             get(number_mgmt::get_hours)
                 .put(number_mgmt::put_hours)
@@ -1715,7 +1723,53 @@ pub async fn numbers(
         None
     };
 
-    Ok(Json(json!({ "numbers": rows, "default_line": default_line })).into_response())
+    Ok(Json(json!({
+        "numbers": rows,
+        "default_line": default_line,
+        // Why the "takes calls" switch is locked, or null when it is not.
+        "inbound_blocker": crate::voip::numbers::inbound_blocker(&state),
+    }))
+    .into_response())
+}
+
+/// `GET …/voip/incoming` — the calls ringing for ME right now.
+pub async fn incoming(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(org_id): Path<Uuid>,
+) -> Result<Response, Response> {
+    let pool = require_pool(&state)?;
+    require_role(pool, org_id, user.user_id, MEMBER).await?;
+    /// `(call, caller, caller's name if known, our number, caller's language)`.
+    type Ringing = (Uuid, String, Option<String>, Option<String>, String);
+    let rows: Vec<Ringing> = sqlx::query_as(
+        "SELECT c.id, c.recipient_e164, ct.name, c.caller_e164, c.target_language
+           FROM voip_calls c LEFT JOIN voip_contacts ct ON ct.id = c.contact_id
+          WHERE c.org_id = $1 AND c.direction = 'inbound' AND c.answered_by IS NULL
+            AND NOT c.missed AND c.status NOT IN ('completed', 'failed')
+            AND c.ring_deadline_at > now() AND $2 = ANY(c.rang_user_ids)
+          ORDER BY c.started_at LIMIT 10",
+    )
+    .bind(org_id)
+    .bind(user.user_id)
+    .fetch_all(pool)
+    .await
+    .map_err(db_err)?;
+    let calls: Vec<_> = rows
+        .into_iter()
+        .map(|(id, from, name, to, language)| {
+            let masked = E164::parse(&from).map(|n| n.masked()).unwrap_or_default();
+            json!({ "id": id, "from": name.unwrap_or(masked), "to": to, "language": language })
+        })
+        .collect();
+    Ok(Json(json!({ "calls": calls })).into_response())
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct AnswerBody {
+    /// What the person picking up speaks. The caller is translated into it.
+    #[serde(default)]
+    language: Option<String>,
 }
 
 /// `POST …/voip/calls/{id}/answer` — I am taking this call (spec 0116 R3).
@@ -1728,6 +1782,7 @@ pub async fn answer_inbound(
     State(state): State<AppState>,
     user: AuthUser,
     Path((org_id, call_id)): Path<(Uuid, Uuid)>,
+    body: Option<Json<AnswerBody>>,
 ) -> Result<Response, Response> {
     let pool = require_pool(&state)?;
     require_role(pool, org_id, user.user_id, MEMBER).await?;
@@ -1759,6 +1814,64 @@ pub async fn answer_inbound(
         return Err(refuse(StatusCode::CONFLICT, "already_answered"));
     };
 
+    // Paid for before it is connected, exactly like a call going out.
+    let vcfg = cfg(&state)?;
+    let release_claim = || async {
+        if let Err(re) = sqlx::query(
+            "UPDATE voip_calls
+                SET answered_by = NULL, user_id = NULL,
+                    ring_deadline_at = now() + interval '5 seconds'
+              WHERE id = $1 AND org_id = $2",
+        )
+        .bind(call_id)
+        .bind(org_id)
+        .execute(pool)
+        .await
+        {
+            // Without this the call has an answerer and no line: nothing would ever close it.
+            // Loud, because only a human can untangle it.
+            tracing::error!(call = %call_id, "could not release the claim: {re}");
+        }
+    };
+    let engine = state.engines.default();
+    let org = service::load_org_settings(pool, org_id)
+        .await
+        .map_err(db_err)?;
+    let records: bool =
+        sqlx::query_scalar("SELECT recording_status <> 'none' FROM voip_calls WHERE id = $1")
+            .bind(call_id)
+            .fetch_one(pool)
+            .await
+            .map_err(db_err)?;
+    let held = crate::voip::inbound::hold_for(
+        pool,
+        vcfg,
+        call_id,
+        Some(user.user_id),
+        Some(engine.metadata()),
+        records,
+        service::hold_minutes(10, &org, vcfg),
+    )
+    .await
+    .map_err(db_err)?;
+    if held.is_none() {
+        release_claim().await;
+        return Err(refuse(StatusCode::PAYMENT_REQUIRED, "insufficient_credits"));
+    }
+    if let Some(lang) = body
+        .and_then(|Json(b)| b.language)
+        .map(|l| l.trim().to_lowercase())
+        .filter(|l| (2..=8).contains(&l.len()) && l != "auto")
+    {
+        sqlx::query("UPDATE voip_calls SET source_language = $2 WHERE id = $1")
+            .bind(call_id)
+            .bind(&lang)
+            .execute(pool)
+            .await
+            .map_err(db_err)?;
+        state.voip_calls.set_operator_language(call_id, &lang);
+    }
+
     // The carrier line is answered only now, by the person who picked up: until this point
     // the caller has heard ringing and nobody has been billed for a connected call.
     for leg in &legs {
@@ -1768,46 +1881,24 @@ pub async fn answer_inbound(
             // claim back so the sweep still sees an unanswered call and closes it, rather
             // than leaving a call recorded as picked up that was never connected.
             tracing::warn!(call = %call_id, "inbound answer failed: {e:?}");
-            if let Err(re) = sqlx::query(
-                "UPDATE voip_calls
-                    SET answered_by = NULL, user_id = NULL,
-                        ring_deadline_at = now() + interval '5 seconds'
-                  WHERE id = $1 AND org_id = $2",
-            )
-            .bind(call_id)
-            .bind(org_id)
-            .execute(pool)
-            .await
-            {
-                // Without this the call has an answerer and no line: nothing would ever
-                // close it. Loud, because only a human can untangle it.
-                tracing::error!(call = %call_id, "could not release the claim after a failed answer: {re}");
+            release_claim().await;
+            let session: Option<Uuid> =
+                sqlx::query_scalar("SELECT session_id FROM voip_calls WHERE id = $1")
+                    .bind(call_id)
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(db_err)?;
+            if let Some(session) = session {
+                crate::voip::reservation::release(pool, call_id, session)
+                    .await
+                    .map_err(db_err)?;
             }
             return Err(refuse(StatusCode::BAD_GATEWAY, "answer_failed"));
         }
     }
 
-    // Tell the caller what this call is, now that it is connected: the same notice an
-    // outbound recipient hears. Best effort — the conversation does not wait on it, and a
-    // failed announcement already means capture is not started (`Delivery::NotAnnounced`).
-    if let Ok(Some(row)) = crate::voip::disclosure::load(pool, call_id).await {
-        let plan = row.plan();
-        for leg in &legs {
-            let leg_id = crate::telephony::LegId::new(leg.clone());
-            if let Err(e) = crate::voip::disclosure::deliver(
-                pool,
-                provider,
-                call_id,
-                &leg_id,
-                &plan,
-                crate::voip::consent::RefusedAction::ContinueUnrecorded,
-            )
-            .await
-            {
-                tracing::warn!(call = %call_id, "inbound disclosure failed: {e}");
-            }
-        }
-    }
+    // The notice, the consent question and the audio path follow from the carrier's `answered`
+    // event, on the same road as a call going out. Speaking here as well said it twice.
 
     crate::business::audit::log_audit_event(
         pool,
@@ -2263,6 +2354,18 @@ pub async fn inbound_webhook(
                 ..
             } = outcome
             {
+                // Answered by the machine that takes messages: nobody is there to translate
+                // for, and the prompt it plays is its own disclosure.
+                let taking_a_message: bool =
+                    sqlx::query_scalar("SELECT missed FROM voip_calls WHERE id = $1")
+                        .bind(call_id)
+                        .fetch_optional(pool)
+                        .await
+                        .map_err(db_err)?
+                        .unwrap_or(false);
+                if taking_a_message {
+                    return Ok(StatusCode::OK.into_response());
+                }
                 // **Disclosure first, media second.** Not a preference — an ordering the
                 // audio path depends on.
                 //

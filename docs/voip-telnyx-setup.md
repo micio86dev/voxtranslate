@@ -350,6 +350,20 @@ matched to a call: `provider`, `provider_region`, `provider_leg_ids`, `answered_
 member. Our own cost and margin are NOT in the payload (spec 0112 R6): the page says only whether
 the carrier's rating is final, or why it is not yet (`provider_cost_not_exposed`).
 
+## Taking calls on a number
+
+1. In Telnyx, route the number's inbound calls to the same Voice API application.
+2. Set `VOIP_INBOUND_COST_PER_MINUTE` to what Telnyx charges for an incoming minute on that number.
+   The rate deck prices outgoing calls only; until this is set no number can be switched on.
+3. Set `VOIP_INBOUND_ENABLED=true`.
+4. In the dashboard, Phone > Numbers: tick "Takes calls", then choose who rings, hours, language,
+   project, and what is kept.
+
+A caller hears ringing until somebody answers in the dialer. The call is priced like an outgoing one,
+with credits held before the line is connected; no credits means it is not connected. A message left
+on voicemail is held for two minutes of line and recording. Forwarding is not available: the carrier
+adapter has no way to bridge two legs, and no hold covers the second one.
+
 ## Compliance and go-live checklist
 
 Contractual and account-side items that code cannot do for you:
