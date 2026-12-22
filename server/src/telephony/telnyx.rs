@@ -336,9 +336,6 @@ fn recording_for_leg(rows: &[Value], leg: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// A code, not a sentence: the dashboard says it in the reader's language.
-const DOCUMENTS_REQUIRED: &str = "documents_required";
-
 /// `features: [{"name": "sms"}, …]` on an available number, as plain names.
 fn feature_names(item: &Value) -> Vec<String> {
     item.get("features")
@@ -1859,7 +1856,10 @@ impl TelephonyProvider for TelnyxProvider {
                             .and_then(|t| t.as_str())
                             .is_some_and(|t| t.contains("regulatory"))
                     })
-                    .map(|_| DOCUMENTS_REQUIRED.to_string());
+                    // Published API text, not dashboard copy, so i18n does not apply: a code here
+                    // changed what existing API clients read and lost the name of the document.
+                    // The dashboard only checks that it is present and shows its own translation.
+                    .map(|name| format!("Local documentation is required for {name}."));
 
                 Some(NumberOffer {
                     country: item
@@ -1929,7 +1929,13 @@ impl TelephonyProvider for TelnyxProvider {
             regulatory_requirement: data
                 .get("requirements_met")
                 .and_then(|m| m.as_bool())
-                .and_then(|met| (!met).then(|| DOCUMENTS_REQUIRED.to_string())),
+                .and_then(|met| {
+                    (!met).then(|| {
+                        // Same published field, same reason to leave the words alone.
+                        "Regulatory documents are required before this number can carry calls."
+                            .to_string()
+                    })
+                }),
             order: parse_order_ref(data),
         })
     }

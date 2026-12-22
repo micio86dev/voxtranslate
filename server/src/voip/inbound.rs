@@ -299,6 +299,8 @@ struct UnansweredRow {
     /// Distinguishes the sweep's TWO passes over the same call: the ring timeout, then
     /// closing the voicemail once the caller has had their two minutes.
     missed: bool,
+    /// The number promises to record nobody who has not pressed the key.
+    needs_a_key: bool,
     /// What this caller was ANSWERED in, so the message prompt is in their language.
     target_language: String,
     /// The org half of `service::capture_intent`'s intersection. A voicemail is a
@@ -336,7 +338,7 @@ pub async fn sweep_unanswered(
                     -- No routing row at all: the documented default (`resolve_ring`).
                     'voicemail'
                 ) AS no_answer_action,
-                missed, c.target_language,
+                missed, c.target_language, c.consent_policy = 'press_key' AS needs_a_key,
                 COALESCE(s.recording_enabled, FALSE) AS org_allows_recording
            FROM voip_calls c
            LEFT JOIN LATERAL (
@@ -399,13 +401,14 @@ async fn close_unanswered(
     row: UnansweredRow,
     deployment_allows_recording: bool,
 ) -> Result<bool, sqlx::Error> {
-    let (call_id, legs, action, already_missed, language, org_allows_recording) = (
+    let (call_id, legs, action, already_missed, language, org_allows_recording, needs_a_key) = (
         row.id,
         row.provider_leg_ids,
         row.no_answer_action,
         row.missed,
         row.target_language,
         row.org_allows_recording,
+        row.needs_a_key,
     );
     if already_missed {
         // Second pass: the message is over. Stop the recording, hang up, and let the
@@ -473,7 +476,19 @@ async fn close_unanswered(
             .await?;
     }
     let capture_allowed = org_allows_recording && deployment_allows_recording;
-    let mut leaves_a_message = action.as_deref() == Some("voicemail") && capture_allowed;
+    let mut leaves_a_message =
+        action.as_deref() == Some("voicemail") && capture_allowed && !needs_a_key;
+    if action.as_deref() == Some("voicemail") && capture_allowed && needs_a_key {
+        // A message is a recording, and this path speaks a notice without asking for the key.
+        // Until it can ask, a number that promises the question takes no message, and says why.
+        tracing::warn!(call = %call_id, "voicemail needs the notice-only policy: hanging up instead");
+        sqlx::query(
+            "UPDATE voip_calls SET failure_reason = 'voicemail_needs_notice_only' WHERE id = $1",
+        )
+        .bind(call_id)
+        .execute(pool)
+        .await?;
+    }
     if leaves_a_message {
         // A message is minutes of the carrier's line and a recording: held for like a call.
         let paid = match state.config.voip.as_ref() {
