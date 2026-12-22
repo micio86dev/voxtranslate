@@ -2551,11 +2551,160 @@ async fn analytics_agree_with_each_other_and_with_the_ledger() {
     assert_eq!(phone["numbers_credits_spent"], 20);
     assert_eq!(phone["telephony_credits_spent"], 26, "the two parts add up");
 
-    // The general dashboard no longer reads "0 calls" for a workspace that phones, and
-    // its by-type spend nets the release into the hold.
-    let general: Value = client()
+    // The overview counts the same calls, in every one of its figures — not a phone number
+    // beside an empty chart.
+    let project: Uuid = sqlx::query_scalar(
+        "INSERT INTO projects (org_id, name, created_by) VALUES ($1, 'SiS', $2) RETURNING id",
+    )
+    .bind(org)
+    .bind(owner)
+    .fetch_one(&srv.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE voip_calls SET project_id = $2, transcription_status = 'ready',
+                recording_status = 'saved', provider_recording_id = 'r-' || id WHERE org_id = $1",
+    )
+    .bind(org)
+    .bind(project)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+    // And a meeting, which adds to the same totals.
+    sqlx::query(
+        "INSERT INTO call_sessions (id, room, org_id, kind, started_at, ended_at)
+         VALUES ($1, 'm', $2, 'call', now() - interval '10 minutes', now())",
+    )
+    .bind(Uuid::new_v4())
+    .bind(org)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+    let overview = || async {
+        let v: Value = client()
+            .get(format!(
+                "{}/api/business/organizations/{org}/analytics?days=365",
+                base(&srv)
+            ))
+            .bearer_auth(&jwt)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        v
+    };
+    let a = overview().await;
+    let n = |v: &Value| v.as_i64().unwrap_or_else(|| panic!("{v} in {a}"));
+    assert_eq!(n(&a["phone"]["calls"]), 2);
+    assert_eq!(a["phone"]["seconds"], phone["totals"]["seconds"]);
+    assert_eq!(
+        n(&a["kpis"]["calls"]),
+        n(&a["phone"]["calls"]) + n(&a["meetings"]["calls"])
+    );
+    assert_eq!(
+        n(&a["kpis"]["minutes"]),
+        12,
+        "2 on the phone, 10 in the meeting"
+    );
+    assert_eq!(n(&a["kpis"]["transcripts"]), 2);
+    assert_eq!(n(&a["kpis"]["recordings"]), 2);
+    let days: i64 = a["calls_by_day"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| n(&d["calls"]))
+        .sum();
+    assert_eq!(days, 3, "the chart adds up to the total");
+    assert_eq!(a["top_projects"][0]["name"], "SiS");
+    assert_eq!(n(&a["top_projects"][0]["calls"]), 2);
+    let hold = a["credits_by_type"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["type"] == "voip_hold")
+        .expect("hold row");
+    assert_eq!(hold["spent"], 6);
+
+    // A test call leaves both pages, says so on both, and stays on the bill.
+    let call: Uuid = sqlx::query_scalar("SELECT id FROM voip_calls WHERE org_id = $1 LIMIT 1")
+        .bind(org)
+        .fetch_one(&srv.pool)
+        .await
+        .unwrap();
+    let mark = client()
+        .put(format!("{}/{call}/test", dial_url(&srv, org)))
+        .bearer_auth(&jwt)
+        .json(&json!({"is_test": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mark.status(), StatusCode::OK);
+    let b = overview().await;
+    assert_eq!(b["phone"]["calls"], 1);
+    assert_eq!(b["test_calls_excluded"], 1);
+    assert_eq!(b["kpis"]["credits_spent"], a["kpis"]["credits_spent"]);
+    let p: Value = client()
         .get(format!(
-            "{}/api/business/organizations/{org}/analytics?days=365",
+            "{}/analytics?days=365",
+            dial_url(&srv, org).trim_end_matches("/calls")
+        ))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(p["totals"]["calls"], 1);
+    assert_eq!(p["test_calls_excluded"], 1);
+    // Not a colleague's to decide.
+    let (member, member_jwt) = user(&srv).await;
+    add_member(&srv, org, member, "member").await;
+    let refused = client()
+        .put(format!("{}/{call}/test", dial_url(&srv, org)))
+        .bearer_auth(&member_jwt)
+        .json(&json!({"is_test": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_members_phone_spend_is_what_was_used_not_what_was_reserved() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    let call = make_call(&srv, org, owner).await;
+    sqlx::query("UPDATE voip_calls SET duration_seconds = 31 WHERE id = $1")
+        .bind(call)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    // The 2026-12-22 call: 139 held by the caller, 131 handed back by the system.
+    for (kind, amount, actor) in [
+        ("voip_hold", -139, Some(owner)),
+        ("voip_hold_release", 131, None),
+    ] {
+        sqlx::query(
+            "INSERT INTO organization_credits_transactions
+                (org_id, amount, type, description, session_id, actor_id)
+             SELECT $1, $2, $3, 't', session_id, $4 FROM voip_calls WHERE id = $5",
+        )
+        .bind(org)
+        .bind(amount)
+        .bind(kind)
+        .bind(actor)
+        .bind(call)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    }
+    let m: Value = client()
+        .get(format!(
+            "{}/api/business/organizations/{org}/members/{owner}/analytics",
             base(&srv)
         ))
         .bearer_auth(&jwt)
@@ -2565,15 +2714,9 @@ async fn analytics_agree_with_each_other_and_with_the_ledger() {
         .json()
         .await
         .unwrap();
-    assert_eq!(general["phone"]["calls"], 2);
-    assert_eq!(general["phone"]["seconds"], 120);
-    let hold = general["credits_by_type"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["type"] == "voip_hold")
-        .expect("hold row");
-    assert_eq!(hold["spent"], 6);
+    assert_eq!(m["credits_spent"], 8, "{m}");
+    assert_eq!(m["phone"]["calls"], 1);
+    assert_eq!(m["calls"], 1);
 }
 
 #[tokio::test]

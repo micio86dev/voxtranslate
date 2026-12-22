@@ -61,6 +61,10 @@ pub fn routes() -> Router<AppState> {
             post(hangup),
         )
         .route(
+            "/api/business/organizations/{org_id}/voip/calls/{call_id}/test",
+            axum::routing::put(mark_test),
+        )
+        .route(
             "/api/business/organizations/{org_id}/voip/calls/{call_id}/ai/retry",
             post(retry_analysis),
         )
@@ -1275,6 +1279,8 @@ struct CallDetailRow {
     /// unavailable again rather than as a dangling "yes" `GET …/recording` can't serve.
     recording_available: bool,
     transcription_status: String,
+    /// Left out of the analytics by an admin. Still billed, still in the history.
+    is_test: bool,
     /// Whether the caller ticked "AI summary + sentiment" at dial time (spec 0111 R23).
     /// Without this the dashboard could not tell "not requested" apart from "requested
     /// but still generating" — both read as no report/sentiment yet — and showed the same
@@ -1322,7 +1328,7 @@ pub async fn detail(
                 c.recording_status,
                 (c.recording_status = 'saved' AND c.provider_recording_id IS NOT NULL)
                     AS recording_available,
-                c.transcription_status, c.ai_analysis_requested, c.consent_status,
+                c.transcription_status, c.is_test, c.ai_analysis_requested, c.consent_status,
                 c.project_id, p.name AS project_name, c.contact_id, ct.name AS contact_name
          FROM voip_calls c
          JOIN call_sessions s ON s.id = c.session_id
@@ -1356,6 +1362,48 @@ pub async fn detail(
     let mut body = serde_json::to_value(&r).unwrap_or_default();
     body["ai_tasks"] = ai;
     Ok(Json(body).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MarkTest {
+    is_test: bool,
+}
+
+/// `PUT …/voip/calls/{id}/test` (admin+) — count this call as business activity, or not.
+///
+/// Analytics only: the call stays in the history and on the bill, because it happened and the
+/// carrier charged for it.
+pub async fn mark_test(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((org_id, call_id)): Path<(Uuid, Uuid)>,
+    Json(body): Json<MarkTest>,
+) -> Result<Response, Response> {
+    let pool = require_pool(&state)?;
+    require_role(pool, org_id, user.user_id, ADMIN).await?;
+    let changed = sqlx::query(
+        "UPDATE voip_calls SET is_test = $3, updated_at = now() WHERE id = $1 AND org_id = $2",
+    )
+    .bind(call_id)
+    .bind(org_id)
+    .bind(body.is_test)
+    .execute(pool)
+    .await
+    .map_err(db_err)?
+    .rows_affected();
+    if changed == 0 {
+        return Err(not_found("call not found"));
+    }
+    crate::business::audit::log_audit_event(
+        pool,
+        org_id,
+        user.user_id,
+        "voip.call.marked_test",
+        "voip_call",
+        call_id,
+        json!({ "is_test": body.is_test }),
+    );
+    Ok(Json(json!({ "is_test": body.is_test })).into_response())
 }
 
 /// `POST …/voip/calls/{id}/ai/retry` — run the failed half of a call's analysis again.

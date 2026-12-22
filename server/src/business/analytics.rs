@@ -23,19 +23,56 @@ pub struct AnalyticsQuery {
     days: Option<i64>,
 }
 
-#[derive(FromRow, Serialize)]
-struct Kpis {
+/// Everything that counts as a conversation, meetings and phone calls alike, one row each.
+///
+/// Every number on the overview is taken from THIS set. They used to be taken from meetings
+/// only, with the phone added beside them as a single figure: a team that telephones saw
+/// "4 phone calls" above an empty chart, no projects and no transcripts.
+///
+/// A phone call's length is the time it was connected, not the time its room existed (which
+/// includes the ringing). A transcript or a recording counts when there is one to open. Test
+/// calls are left out. `$1` = organisation, `$2` = days.
+const ACTIVITY: &str = "WITH activity AS (
+    SELECT cs.started_at, cs.project_id, FALSE AS phone,
+           GREATEST(COALESCE(EXTRACT(EPOCH FROM (cs.ended_at - cs.started_at)), 0), 0)::bigint
+               AS seconds,
+           (cs.transcript_status = 'ready' OR (cs.transcript_status = 'none' AND EXISTS (
+                SELECT 1 FROM transcript_events te
+                 WHERE te.session_id = cs.id AND te.event_type = 'speech'))) AS transcript,
+           cs.recording_storage_path IS NOT NULL AS recording
+      FROM call_sessions cs
+     WHERE cs.org_id = $1 AND cs.kind = 'call'
+       AND cs.started_at >= now() - make_interval(days => $2::int)
+    UNION ALL
+    SELECT c.started_at, c.project_id, TRUE,
+           COALESCE(c.duration_seconds, 0)::bigint,
+           c.transcription_status = 'ready',
+           c.recording_status = 'saved' AND c.provider_recording_id IS NOT NULL
+      FROM voip_calls c
+     WHERE c.org_id = $1 AND NOT c.is_test
+       AND c.started_at >= now() - make_interval(days => $2::int)
+)";
+
+/// Whole minutes for display, rounded to the nearest. Rounded ONCE, from the summed seconds:
+/// rounding every call and adding the results is how two pages come to disagree.
+fn minutes(seconds: i64) -> i64 {
+    (seconds + 30) / 60
+}
+
+#[derive(FromRow)]
+struct Totals {
+    phone: bool,
     calls: i64,
-    minutes: i64,
+    seconds: i64,
     transcripts: i64,
     recordings: i64,
 }
 
-#[derive(FromRow, Serialize)]
+#[derive(FromRow)]
 struct DayPoint {
     day: String,
     calls: i64,
-    minutes: i64,
+    seconds: i64,
 }
 
 #[derive(FromRow, Serialize)]
@@ -46,12 +83,12 @@ struct TypeSpend {
     spent: i64,
 }
 
-#[derive(FromRow, Serialize)]
+#[derive(FromRow)]
 struct ProjectStat {
     project_id: Uuid,
     name: String,
     calls: i64,
-    minutes: i64,
+    seconds: i64,
 }
 
 #[derive(FromRow, Serialize)]
@@ -90,24 +127,32 @@ pub async fn summary(
 
     let days = q.days.unwrap_or(30).clamp(1, 365);
 
-    // KPI totals. Minutes come from ended_at − started_at (in-progress calls
-    // contribute 0). `transcripts` = calls whose post-call transcript is ready.
-    let kpis: Kpis = sqlx::query_as(
-        "SELECT
-             count(*)::bigint AS calls,
-             COALESCE(SUM(CASE WHEN ended_at IS NOT NULL
-                          THEN EXTRACT(EPOCH FROM (ended_at - started_at)) / 60 ELSE 0 END), 0)::bigint AS minutes,
-             count(*) FILTER (WHERE transcript_status = 'ready')::bigint AS transcripts,
-             count(*) FILTER (WHERE recording_storage_path IS NOT NULL)::bigint AS recordings
-         FROM call_sessions
-         WHERE org_id = $1 AND kind = 'call'
-           AND started_at >= now() - make_interval(days => $2::int)",
-    )
+    let by_kind: Vec<Totals> = sqlx::query_as(&format!(
+        "{ACTIVITY}
+         SELECT phone, count(*)::bigint AS calls, COALESCE(sum(seconds), 0)::bigint AS seconds,
+                count(*) FILTER (WHERE transcript)::bigint AS transcripts,
+                count(*) FILTER (WHERE recording)::bigint AS recordings
+           FROM activity GROUP BY phone"
+    ))
     .bind(org_id)
     .bind(days)
-    .fetch_one(pool)
+    .fetch_all(pool)
     .await
     .map_err(db_err)?;
+    let sum = |f: fn(&Totals) -> i64| -> i64 { by_kind.iter().map(f).sum() };
+    let side = |phone: bool| {
+        let t = by_kind.iter().find(|t| t.phone == phone);
+        let seconds = t.map_or(0, |t| t.seconds);
+        json!({
+            "calls": t.map_or(0, |t| t.calls),
+            "seconds": seconds,
+            "minutes": minutes(seconds),
+        })
+    };
+    // Said on the page, so a call that is missing from it is missing for a stated reason.
+    let test_calls = crate::voip::analytics::excluded_test_calls(pool, org_id, days)
+        .await
+        .map_err(db_err)?;
 
     // Spend by ledger type (consumption only → negative amounts, reported as a
     // positive number).
@@ -130,57 +175,48 @@ pub async fn summary(
     .map_err(db_err)?;
     let credits_spent: i64 = by_type.iter().map(|t| t.spent).sum();
 
-    // Telephone calls live in `voip_calls`, not in the meeting rollup above (`kind = 'call'`),
-    // so a workspace that only phones read "0 calls". Reported as its own labelled figure
-    // rather than folded into the meetings numbers, which mean something different.
-    let (phone_calls, phone_seconds): (i64, i64) = sqlx::query_as(
-        "SELECT count(*)::bigint, COALESCE(sum(duration_seconds), 0)::bigint
-           FROM voip_calls
-          WHERE org_id = $1 AND started_at >= now() - make_interval(days => $2::int)",
-    )
-    .bind(org_id)
-    .bind(days)
-    .fetch_one(pool)
-    .await
-    .map_err(db_err)?;
-
-    // Calls + minutes per day (ascending) for the trend chart.
-    let by_day: Vec<DayPoint> = sqlx::query_as(
-        "SELECT to_char(date_trunc('day', started_at), 'YYYY-MM-DD') AS day,
-                count(*)::bigint AS calls,
-                COALESCE(SUM(CASE WHEN ended_at IS NOT NULL
-                             THEN EXTRACT(EPOCH FROM (ended_at - started_at)) / 60 ELSE 0 END), 0)::bigint AS minutes
-         FROM call_sessions
-         WHERE org_id = $1 AND kind = 'call'
-           AND started_at >= now() - make_interval(days => $2::int)
-         GROUP BY day
-         ORDER BY day",
-    )
+    // Per day (ascending) for the trend chart.
+    let by_day: Vec<DayPoint> = sqlx::query_as(&format!(
+        "{ACTIVITY}
+         SELECT to_char(date_trunc('day', started_at), 'YYYY-MM-DD') AS day,
+                count(*)::bigint AS calls, COALESCE(sum(seconds), 0)::bigint AS seconds
+           FROM activity GROUP BY 1 ORDER BY 1"
+    ))
     .bind(org_id)
     .bind(days)
     .fetch_all(pool)
     .await
     .map_err(db_err)?;
+    let by_day: Vec<_> = by_day
+        .into_iter()
+        .map(|d| {
+            json!({"day": d.day, "calls": d.calls, "seconds": d.seconds,
+                   "minutes": minutes(d.seconds)})
+        })
+        .collect();
 
     // Busiest projects in the window.
-    let top_projects: Vec<ProjectStat> = sqlx::query_as(
-        "SELECT p.id AS project_id, p.name AS name,
-                count(*)::bigint AS calls,
-                COALESCE(SUM(CASE WHEN cs.ended_at IS NOT NULL
-                             THEN EXTRACT(EPOCH FROM (cs.ended_at - cs.started_at)) / 60 ELSE 0 END), 0)::bigint AS minutes
-         FROM call_sessions cs
-         JOIN projects p ON p.id = cs.project_id
-         WHERE cs.org_id = $1 AND cs.kind = 'call'
-           AND cs.started_at >= now() - make_interval(days => $2::int)
-         GROUP BY p.id, p.name
-         ORDER BY calls DESC, minutes DESC
-         LIMIT 8",
-    )
+    let top_projects: Vec<ProjectStat> = sqlx::query_as(&format!(
+        "{ACTIVITY}
+         SELECT p.id AS project_id, p.name AS name, count(*)::bigint AS calls,
+                COALESCE(sum(a.seconds), 0)::bigint AS seconds
+           FROM activity a JOIN projects p ON p.id = a.project_id
+          GROUP BY p.id, p.name
+          ORDER BY calls DESC, seconds DESC, p.name
+          LIMIT 8"
+    ))
     .bind(org_id)
     .bind(days)
     .fetch_all(pool)
     .await
     .map_err(db_err)?;
+    let top_projects: Vec<_> = top_projects
+        .into_iter()
+        .map(|p| {
+            json!({"project_id": p.project_id, "name": p.name, "calls": p.calls,
+                   "seconds": p.seconds, "minutes": minutes(p.seconds)})
+        })
+        .collect();
 
     // Webinar KPIs for the same window (spec: Webinar Analytics, Phase D). Added as
     // a `webinars` sub-object rather than a breaking reshape of `kpis`. Broadcasts
@@ -213,14 +249,17 @@ pub async fn summary(
     Ok(Json(json!({
         "range_days": days,
         "kpis": {
-            "calls": kpis.calls,
-            "minutes": kpis.minutes,
-            "transcripts": kpis.transcripts,
-            "recordings": kpis.recordings,
+            "calls": sum(|t| t.calls),
+            "minutes": minutes(sum(|t| t.seconds)),
+            "transcripts": sum(|t| t.transcripts),
+            "recordings": sum(|t| t.recordings),
             "credits_spent": credits_spent,
         },
         "credits_by_type": by_type,
-        "phone": { "calls": phone_calls, "minutes": phone_seconds / 60, "seconds": phone_seconds },
+        // The two halves of `kpis.calls`: they always add up to it.
+        "meetings": side(false),
+        "phone": side(true),
+        "test_calls_excluded": test_calls,
         "calls_by_day": by_day,
         "top_projects": top_projects,
         "webinars": webinars,
@@ -255,10 +294,10 @@ pub async fn member_summary(
     let (name, email) = who.ok_or_else(|| not_found("member not found"))?;
 
     // Calls joined + minutes in calls (open rows fall back to the call's end / now).
-    let (calls, minutes): (i64, i64) = sqlx::query_as(
+    let (meetings, meeting_seconds): (i64, i64) = sqlx::query_as(
         "SELECT count(DISTINCT sp.session_id)::bigint,
                 COALESCE(SUM(EXTRACT(EPOCH FROM
-                    (COALESCE(sp.left_at, cs.ended_at, now()) - sp.joined_at)) / 60), 0)::bigint
+                    (COALESCE(sp.left_at, cs.ended_at, now()) - sp.joined_at))), 0)::bigint
          FROM session_participants sp
          JOIN call_sessions cs ON cs.id = sp.session_id
          WHERE cs.org_id = $1 AND cs.kind = 'call' AND sp.user_id = $2
@@ -271,13 +310,35 @@ pub async fn member_summary(
     .await
     .map_err(db_err)?;
 
-    // Credits this member personally triggered, bucketed by type.
+    // The phone calls they placed or answered, counted as they are everywhere else.
+    let (phone_calls, phone_seconds): (i64, i64) = sqlx::query_as(
+        "SELECT count(*)::bigint, COALESCE(sum(duration_seconds), 0)::bigint
+           FROM voip_calls
+          WHERE org_id = $1 AND user_id = $2 AND NOT is_test
+            AND started_at >= now() - make_interval(days => $3::int)",
+    )
+    .bind(org_id)
+    .bind(target)
+    .bind(days)
+    .fetch_one(pool)
+    .await
+    .map_err(db_err)?;
+
+    // Credits this member personally triggered, bucketed by type. The part of a call's hold
+    // that is handed back is written by the system, with no actor, so it is found through the
+    // hold it belongs to: without it a one-minute call read as the ten minutes it reserved.
     let by_type: Vec<TypeSpend> = sqlx::query_as(
-        "SELECT type, COALESCE(SUM(-amount), 0)::bigint AS spent
-         FROM organization_credits_transactions
-         WHERE org_id = $1 AND actor_id = $2 AND amount < 0
-           AND created_at >= now() - make_interval(days => $3::int)
-         GROUP BY type
+        "SELECT CASE WHEN t.type = 'voip_hold_release' THEN 'voip_hold' ELSE t.type END AS type,
+                COALESCE(SUM(-t.amount), 0)::bigint AS spent
+         FROM organization_credits_transactions t
+         WHERE t.org_id = $1
+           AND t.created_at >= now() - make_interval(days => $3::int)
+           AND ((t.actor_id = $2 AND t.amount < 0)
+                OR (t.type = 'voip_hold_release' AND EXISTS (
+                    SELECT 1 FROM organization_credits_transactions h
+                     WHERE h.org_id = $1 AND h.type = 'voip_hold' AND h.actor_id = $2
+                       AND h.session_id = t.session_id)))
+         GROUP BY 1
          ORDER BY spent DESC",
     )
     .bind(org_id)
@@ -312,8 +373,9 @@ pub async fn member_summary(
     Ok(Json(json!({
         "range_days": days,
         "user": { "id": target, "name": name, "email": email },
-        "calls": calls,
-        "minutes_in_calls": minutes,
+        "calls": meetings + phone_calls,
+        "minutes_in_calls": minutes(meeting_seconds + phone_seconds),
+        "phone": { "calls": phone_calls, "seconds": phone_seconds },
         "credits_spent": credits_spent,
         "credits_by_type": by_type,
         "collaborators": collaborators,
