@@ -3174,6 +3174,19 @@ async fn a_segment_spoken_before_consent_is_dropped_and_one_after_it_is_kept() {
         }
     }
     assert_eq!(rows("after").await, 1, "words after consent must be kept");
+
+    // A sentence SPOKEN before consent whose translation only returns after it (the Groq
+    // round-trip) is still pre-consent speech: judged by when it was said, not recorded.
+    let mut late = say("said-before-recorded-after");
+    late.ts = chrono::Utc::now() - chrono::Duration::minutes(5);
+    svc.record(late);
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    svc.flush().await;
+    assert_eq!(
+        rows("said-before-recorded-after").await,
+        0,
+        "late-emitted pre-consent speech is never kept"
+    );
 }
 
 #[tokio::test]

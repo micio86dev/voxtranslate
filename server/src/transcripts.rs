@@ -183,8 +183,9 @@ pub struct TranscriptService {
 #[derive(Clone)]
 struct CallGate {
     call_id: Uuid,
-    /// Latched once the stamp has been seen; the stamp is never cleared mid-call.
-    open: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The moment capture was permitted, latched once seen; the stamp is never cleared
+    /// mid-call. An event is kept only if it was SPOKEN at or after it.
+    stamp: std::sync::Arc<std::sync::OnceLock<DateTime<Utc>>>,
 }
 
 impl TranscriptService {
@@ -207,12 +208,15 @@ impl TranscriptService {
     /// answered seconds into the call — so deciding once at session start (as this used to)
     /// meant a call with a consent step never transcribed anything, silently. Asking per
     /// event closes that: words spoken before the stamp are dropped, words after it kept.
+    /// "Spoken" is the event's own `ts` (stamped before translation), not the moment it is
+    /// recorded: a sentence said before consent whose translation comes back after it must
+    /// still be dropped.
     /// Fails closed: an unreadable row or a query error keeps nothing.
     pub fn for_call(&self, call_id: Uuid) -> Self {
         Self {
             gate: Some(CallGate {
                 call_id,
-                open: Default::default(),
+                stamp: Default::default(),
             }),
             ..self.clone()
         }
@@ -297,13 +301,14 @@ impl TranscriptService {
     /// Queue an event for batched insertion. Fire-and-forget: never blocks the
     /// subtitle/chat hot path.
     pub fn record(&self, event: TranscriptEvent) {
-        use std::sync::atomic::Ordering;
         let Some(gate) = self.gate.clone() else {
             let _ = self.tx.send(RecorderMsg::Event(Box::new(event)));
             return;
         };
-        if gate.open.load(Ordering::Relaxed) {
-            let _ = self.tx.send(RecorderMsg::Event(Box::new(event)));
+        if let Some(stamp) = gate.stamp.get() {
+            if event.ts >= *stamp {
+                let _ = self.tx.send(RecorderMsg::Event(Box::new(event)));
+            }
             return;
         }
         let (pool, tx) = (self.pool.clone(), self.tx.clone());
@@ -315,9 +320,11 @@ impl TranscriptService {
             .fetch_optional(&pool)
             .await;
             match stamped {
-                Ok(Some(Some(_))) => {
-                    gate.open.store(true, Ordering::Relaxed);
-                    let _ = tx.send(RecorderMsg::Event(Box::new(event)));
+                Ok(Some(Some(stamp))) => {
+                    let stamp = *gate.stamp.get_or_init(|| stamp);
+                    if event.ts >= stamp {
+                        let _ = tx.send(RecorderMsg::Event(Box::new(event)));
+                    }
                 }
                 Ok(_) => {}
                 Err(e) => {
