@@ -345,3 +345,11 @@ Authorization: Bearer <admin or owner token>
 
 Nothing here needs a migration to be reverted. `056_voip.sql` only adds tables and one
 partial index; leaving it applied with the feature off is inert.
+
+## 7c. Carrier details on the call page
+
+`GET …/voip/calls/{id}` also returns what the carrier reported, so a ticket with the carrier can be
+matched to a call: `provider`, `provider_region`, `provider_leg_ids`, `answered_at`, `hangup_cause`,
+`sip_code`, `billed_sec` and `provider_cost_reason`. These are facts about the call, shown to every
+member. Our own cost and margin are NOT in the payload (spec 0112 R6): the page says only whether
+the carrier's rating is final, or why it is not yet (`provider_cost_not_exposed`).

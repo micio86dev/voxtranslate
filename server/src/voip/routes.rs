@@ -1189,6 +1189,15 @@ struct CallDetailRow {
     quote_snapshot: Option<serde_json::Value>,
     /// The carrier's leg ids, for a support conversation with the provider.
     provider_leg_ids: Vec<String>,
+    /// Which carrier ran the call, and the region it ran in (a residency claim that can be
+    /// checked afterwards), and the seconds the carrier billed — all facts about the call,
+    /// none of them our cost.
+    provider: String,
+    provider_region: Option<String>,
+    billed_sec: Option<i32>,
+    /// Why the provider's cost is not final yet (`provider_cost_not_exposed`, …). A reason
+    /// code, never an amount: our cost and margin stay on the server.
+    provider_cost_reason: Option<String>,
     /// Why each capture is NOT happening (`not_requested`, `org_disabled`,
     /// `deployment_disabled`, `needs_transcript`), or null when it is. Lets the detail page
     /// explain an absent recording instead of hiding the section.
@@ -1257,6 +1266,7 @@ pub async fn detail(
                 c.started_at, c.answered_at, c.ended_at, c.duration_seconds, c.credits_consumed,
                 c.caller_e164, c.reserved_credits, c.hangup_cause, c.sip_code,
                 c.consent_method, c.quote_snapshot, c.provider_leg_ids,
+                c.provider, c.provider_region, c.billed_sec, c.provider_cost_reason,
                 c.recording_reason, c.transcription_reason, c.ai_analysis_reason,
                 c.ai_analysis_attempts, c.ai_analysis_error, c.recording_error,
                 c.quoted_price_per_min,
