@@ -317,6 +317,11 @@ Authorization: Bearer <admin or owner token>
   (`voip.diagnostics.viewed`, destination masked).
 - A tier that cannot carry phone audio (client-direct engines such as Enhanced) is refused,
   never substituted.
+- Enhanced is meetings-only: it is not offered in the dialer or in phone settings, and saving it as the
+  default is refused (`engine_not_available…`). Migration 075 moved any organisation whose stored phone
+  default was Enhanced to **Standard** (never to a pricier tier), kept the old value in
+  `default_engine_migrated_from`, and settings + dialer show a notice until an admin dismisses it
+  (`DELETE …/voip/settings/engine-notice`). Past calls keep their own tier and stay readable.
 - Pricing detail in the response: `rate.raw_cost_per_minute` (the carrier's deck rate before any
   stale margin), `rate.fetched_at` / `fresh_until` / `expires_at`, `rate.stale_margin_percent`,
   `quote.markup_amount` / `markup_percent`, and `quote.breakdown` (translation, destination,
