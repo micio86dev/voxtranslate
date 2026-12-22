@@ -1789,11 +1789,15 @@ async fn the_call_detail_carries_what_was_quoted_held_and_presented() {
     assert!(d["provider_leg_ids"]
         .as_array()
         .is_some_and(|a| !a.is_empty()));
+    assert!(d["provider"].is_string(), "which carrier ran the call");
     // Fields that have no value yet are present and null, never absent.
     for k in [
         "hangup_cause",
         "sip_code",
         "answered_at",
+        "provider_region",
+        "billed_sec",
+        "provider_cost_reason",
         "consent_method",
         "recording_reason",
         "transcription_reason",
