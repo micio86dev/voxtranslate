@@ -980,8 +980,12 @@ fn started_at() -> chrono::DateTime<chrono::Utc> {
 }
 
 async fn version_handler() -> Json<serde_json::Value> {
-    let commit = option_env!("GIT_SHA")
-        .map(str::to_string)
+    // Written into the build context by `.github/scripts/railway-deploy.sh`. Railway has no
+    // git source for this service, so nothing else in the image knows what it was built from.
+    let stamped = include_str!("../assets/build-commit.txt").trim();
+    let commit = Some(stamped.to_string())
+        .filter(|s| s != "unknown")
+        .or_else(|| option_env!("GIT_SHA").map(str::to_string))
         .or_else(|| std::env::var("GIT_SHA").ok())
         .or_else(|| std::env::var("RAILWAY_GIT_COMMIT_SHA").ok())
         .filter(|s| !s.trim().is_empty())

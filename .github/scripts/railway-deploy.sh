@@ -43,6 +43,12 @@ status_of() {
 previous_id="$(latest_id)"
 echo "Previous deployment: ${previous_id:-<none>}"
 
+# What `/version` answers with. The file is tracked with the value "unknown", so a build that
+# did not come through here says so instead of naming a commit it was not built from.
+if [ -f assets/build-commit.txt ]; then
+  git rev-parse HEAD > assets/build-commit.txt
+fi
+
 railway up --detach --service "$SERVICE"
 
 # The new deployment does not appear instantly; wait for an id that is not the old one.
