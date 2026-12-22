@@ -60,3 +60,7 @@ All units run inline: they share `voip/webhook.rs`, `voip/routes.rs` and the das
   confirmed by the person listening.
 - T10: porting is NOT built; the page says so. Release now looks the line up by its number, because an order's id is not the line's id.
   Not proven against Telnyx: no purchase or release was made.
+- Independent check (22 Dec) before release found, and this batch fixed (migration 083): an inbound call could reprice outbound calls;
+  a phone room outlived its call with nobody paying; an old server could undo 079; a lost summary could be charged twice; slow
+  carrier lookups could hold up the sweep. A learned rate must now explain its own bill and stay within 3x of the deck.
+- Known gap: with `VOIP_VIDEO_ENABLED` on, `/ws` does not check the signed video ticket. Fix before enabling video. The flag is off.

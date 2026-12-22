@@ -381,23 +381,21 @@ async fn deck_candidates(
         .collect())
 }
 
-/// The `(prefix, origination)` of the deck row a call to `dest` is priced from, whatever its
+/// The deck row a call to `dest` is priced from, whatever its
 /// age: the row an observed price stands in for.
 pub(crate) async fn deck_row(
     pool: &Pool,
     provider: &str,
     dest: &E164,
     origin_digits: Option<&str>,
-) -> Result<Option<(String, String)>, sqlx::Error> {
+) -> Result<Option<Rate>, sqlx::Error> {
     let any_age = pricing::RateFreshness {
         fresh_max: Duration::days(365_000),
         stale_max: Duration::days(365_000),
         margin: Decimal::ZERO,
     };
     let rows = deck_candidates(pool, provider, dest).await?;
-    Ok(pricing::pick_rate(rows, origin_digits, Utc::now(), any_age)
-        .ok()
-        .map(|r| (r.prefix, r.origination)))
+    Ok(pricing::pick_rate(rows, origin_digits, Utc::now(), any_age).ok())
 }
 
 /// Replace a deck price with the one the carrier was seen to charge, when that is newer.

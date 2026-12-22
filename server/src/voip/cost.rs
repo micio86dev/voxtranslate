@@ -16,6 +16,9 @@ use crate::voip::pricing::{self, ProviderCost};
 /// How long the carrier is given to produce a record before the call says there is none.
 const GIVE_UP_DAYS: i32 = 7;
 
+/// Calls asked about per pass.
+const MAX_PER_PASS: i64 = 20;
+
 /// The cost breakdown a call was priced on, kept so its invoice can be compared part by part.
 /// Stored apart from `quote_snapshot`, which the customer can read.
 pub fn cost_quote(cost: &ProviderCost) -> serde_json::Value {
@@ -91,6 +94,7 @@ type Row = (
     String,
     Option<String>,
     chrono::DateTime<chrono::Utc>,
+    bool,
 );
 
 /// Ask the carrier what finished calls cost. Returns how many were reconciled.
@@ -114,10 +118,15 @@ pub async fn reconcile_costs(
     // Often at first — a call is rated within minutes — then once an hour, then once a day.
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT id, provider_leg_ids, customer_charge_usd, duration_seconds, provider_cost_quote,
-                recipient_e164, caller_e164, ended_at
+                recipient_e164, caller_e164, ended_at, direction = 'outbound'
            FROM voip_calls
           WHERE status = 'completed' AND actual_provider_cost_usd IS NULL
-            AND provider_cost_status IS NULL
+            -- The second arm is a verdict older servers wrote for want of a way to ask. A
+            -- deploy overlaps the server it replaces, which can write it again AFTER the
+            -- migration that cleared it.
+            AND (provider_cost_status IS NULL
+                 OR (provider_cost_status = 'unavailable'
+                     AND provider_cost_reason = 'provider_cost_not_exposed'))
             AND ended_at IS NOT NULL AND ended_at > now() - interval '30 days'
             AND (provider_cost_checked_at IS NULL OR provider_cost_checked_at < now() - CASE
                    WHEN ended_at > now() - interval '1 hour' THEN interval '2 minutes'
@@ -126,12 +135,14 @@ pub async fn reconcile_costs(
           ORDER BY ended_at DESC
           LIMIT $1",
     )
-    .bind(limit.clamp(1, 200))
+    // Few at a time: these are calls over the network inside the sweep that also hangs up
+    // overrunning calls.
+    .bind(limit.clamp(1, MAX_PER_PASS))
     .fetch_all(pool)
     .await?;
 
     let mut done = 0;
-    for (call_id, legs, charged, seconds, quote, to, from, ended_at) in rows {
+    for (call_id, legs, charged, seconds, quote, to, from, ended_at, outbound) in rows {
         let (mut carrier, mut found, mut rate, mut billed) = (Decimal::ZERO, 0usize, None, 0u64);
         for leg in &legs {
             match provider.fetch_cdr(&LegId::new(leg.clone())).await {
@@ -151,6 +162,9 @@ pub async fn reconcile_costs(
                 Err(e) if e.is_transient() || matches!(e, ProviderError::Unauthorized) => {
                     // Down, or slowing us down: the calls after this one would fail the same
                     // way. Nothing is concluded about any of them.
+                    // Stamped even so, or one call that always fails is asked about first
+                    // every minute and no older call is ever reached.
+                    checked(pool, call_id).await?;
                     tracing::warn!(error = %e, "could not ask the carrier what calls cost");
                     return Ok(done);
                 }
@@ -162,10 +176,7 @@ pub async fn reconcile_costs(
                 ),
             }
         }
-        sqlx::query("UPDATE voip_calls SET provider_cost_checked_at = now() WHERE id = $1")
-            .bind(call_id)
-            .execute(pool)
-            .await?;
+        checked(pool, call_id).await?;
         // Every leg or none: half a cost is a wrong cost that looks like a right one.
         if found == 0 || found < legs.len() {
             continue;
@@ -191,9 +202,17 @@ pub async fn reconcile_costs(
         .execute(pool)
         .await?;
 
-        let prefix = match rate {
+        // Outbound only: on an inbound call `to` is the stranger who rang us, and what it
+        // cost to be called BY them says nothing about what it costs to call them.
+        let prefix = match rate.filter(|_| outbound) {
             Some(rate) => {
-                remember_rate(pool, voip, &to, from.as_deref(), rate, billed, ended_at).await?
+                let seen = Seen {
+                    rate,
+                    billed,
+                    cost: carrier,
+                    at: ended_at,
+                };
+                remember_rate(pool, voip, &to, from.as_deref(), seen).await?
             }
             None => None,
         };
@@ -247,6 +266,39 @@ async fn mark_unavailable(
     Ok(())
 }
 
+async fn checked(pool: &Pool, call_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE voip_calls SET provider_cost_checked_at = now() WHERE id = $1")
+        .bind(call_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// What the carrier's record of one call says its rate was.
+struct Seen {
+    rate: Decimal,
+    billed: u64,
+    cost: Decimal,
+    at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Whether an observed rate may set prices. Two independent checks, because it decides what
+/// every later call to that destination is sold for:
+///
+/// - it explains the bill: rate × billed minutes is what was charged. This is also what proves
+///   the field is per MINUTE, which its name does not say;
+/// - it is in the same world as the deck: within a factor of three either way.
+fn believable(rate: Decimal, billed: u64, cost: Decimal, deck: Decimal) -> bool {
+    let explained = rate * Decimal::from(billed) / Decimal::from(60);
+    let slack = (cost * Decimal::new(10, 2)).max(Decimal::new(2, 4));
+    let three = Decimal::from(3);
+    billed > 0
+        && cost > Decimal::ZERO
+        && (explained - cost).abs() <= slack
+        && rate * three >= deck
+        && rate <= deck * three
+}
+
 /// Keep the price the carrier actually applied, against the deck row it stands in for.
 /// Returns the prefix, for the alert.
 async fn remember_rate(
@@ -254,9 +306,7 @@ async fn remember_rate(
     cfg: &crate::config::VoipConfig,
     to: &str,
     from: Option<&str>,
-    rate: Decimal,
-    billed: u64,
-    observed_at: chrono::DateTime<chrono::Utc>,
+    seen: Seen,
 ) -> Result<Option<String>, sqlx::Error> {
     let Ok(dest) = E164::parse(to) else {
         return Ok(None);
@@ -266,6 +316,15 @@ async fn remember_rate(
     else {
         return Ok(None);
     };
+    if !believable(seen.rate, seen.billed, seen.cost, row.raw_cost_per_minute) {
+        tracing::error!(
+            code = "voip_rate_not_believed",
+            prefix = %row.prefix, rate = %seen.rate, cost = %seen.cost,
+            billed_seconds = seen.billed, deck = %row.raw_cost_per_minute,
+            "the carrier's rate does not fit its own bill or our deck; not used for pricing"
+        );
+        return Ok(Some(row.prefix));
+    }
     sqlx::query(
         "INSERT INTO voip_rate_observations
             (provider, prefix, origination, rate_per_minute, billed_seconds, observed_at)
@@ -277,14 +336,14 @@ async fn remember_rate(
           WHERE voip_rate_observations.observed_at <= EXCLUDED.observed_at",
     )
     .bind(&cfg.provider)
-    .bind(&row.0)
-    .bind(&row.1)
-    .bind(rate)
-    .bind(i32::try_from(billed).unwrap_or(i32::MAX))
-    .bind(observed_at)
+    .bind(&row.prefix)
+    .bind(&row.origination)
+    .bind(seen.rate)
+    .bind(i32::try_from(seen.billed).unwrap_or(i32::MAX))
+    .bind(seen.at)
     .execute(pool)
     .await?;
-    Ok(Some(row.0))
+    Ok(Some(row.prefix))
 }
 
 #[cfg(test)]
@@ -293,6 +352,19 @@ mod tests {
 
     fn d(s: &str) -> Decimal {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn a_rate_sets_prices_only_when_it_explains_the_bill_and_resembles_the_deck() {
+        let deck = d("0.0211");
+        assert!(believable(d("0.0211"), 60, d("0.0211"), deck));
+        assert!(believable(d("0.02"), 31, d("0.0103"), deck));
+        // Per second, or for the whole call: the arithmetic does not close.
+        assert!(!believable(d("0.00035"), 60, d("0.0211"), deck));
+        assert!(!believable(d("0.0211"), 300, d("0.0211"), deck));
+        // Closes, but is another destination's (or direction's) price.
+        assert!(!believable(d("0.0035"), 60, d("0.0035"), d("0.30")));
+        assert!(!believable(d("0.0211"), 0, d("0"), deck));
     }
 
     #[test]

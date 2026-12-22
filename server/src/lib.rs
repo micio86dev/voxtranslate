@@ -117,6 +117,8 @@ const WS_MSG_WINDOW: Duration = Duration::from_secs(5);
 /// frozen / half-open client — it's closed so its peer can't linger in the room as
 /// a stale "ghost" tile (the disconnect cleanup then removes it for everyone).
 const WS_PING_INTERVAL: Duration = Duration::from_secs(15);
+/// How often a browser in a phone call's room is checked against the call.
+const PHONE_ROOM_CHECK: Duration = Duration::from_secs(3);
 const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// RAII guard for the live WS-connection counter: `acquire` increments and returns the
@@ -2159,6 +2161,8 @@ async fn handle_peer(socket: WebSocket, params: WsParams, mut state: AppState, c
     // frozen / half-open — break out so the disconnect cleanup evicts the ghost peer.
     let mut last_activity = Instant::now();
     let mut idle_check = tokio::time::interval(WS_PING_INTERVAL);
+    let mut phone_check = tokio::time::interval(PHONE_ROOM_CHECK);
+    phone_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
@@ -2860,6 +2864,33 @@ async fn handle_peer(socket: WebSocket, params: WsParams, mut state: AppState, c
                 // let the normal teardown below run (PeerLeft, session finalize).
                 tracing::warn!(%id, "outbound channel saturated (slow consumer) — closing connection (#123)");
                 break;
+            }
+            _ = phone_check.tick(), if phone.is_some() => {
+                // The call is what pays for this room. Once it is over nobody does, and the
+                // room must not live on as a free translated meeting: `phone_call_ended`
+                // asks a client to leave, this makes it so.
+                let over = match (state.pool.as_ref(), phone.as_ref()) {
+                    (Some(pool), Some(p)) => crate::voip::session::call_is_over(pool, p.call_id)
+                        .await
+                        .unwrap_or_else(|e| {
+                            tracing::error!("phone room liveness check failed: {e}");
+                            false
+                        }),
+                    _ => false,
+                };
+                if over {
+                    if let Some(p) = phone.as_ref() {
+                        let _ = out_tx.send(
+                            ServerMessage::PhoneCallEnded {
+                                peer_id: String::new(),
+                                call_id: p.call_id.to_string(),
+                                reason: "remote_hangup".to_string(),
+                            }
+                            .to_json(),
+                        );
+                    }
+                    break;
+                }
             }
             _ = idle_check.tick() => {
                 // No frame (not even an automatic Pong) for the whole timeout ⇒ the

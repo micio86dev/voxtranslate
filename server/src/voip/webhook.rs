@@ -546,16 +546,17 @@ pub async fn run_sweep(state: crate::AppState, interval: std::time::Duration, ba
                 Err(e) => tracing::error!(error = %e, "voip consent timeout sweep failed"),
             }
 
-            match crate::voip::capture::settle_recordings(pool, provider, batch).await {
-                Ok(0) => {}
-                Ok(n) => tracing::info!(count = n, "settled phone recordings"),
-                Err(e) => tracing::error!(error = %e, "voip recording settle sweep failed"),
-            }
-
             match reap_overrunning_calls(pool, provider, batch).await {
                 Ok(0) => {}
                 Ok(n) => tracing::warn!(count = n, "ended calls past their maximum duration"),
                 Err(e) => tracing::error!(error = %e, "voip duration reaper failed"),
+            }
+
+            // After the reaper: it asks the carrier questions, and ending a call cannot wait.
+            match crate::voip::capture::settle_recordings(pool, provider, batch).await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(count = n, "settled phone recordings"),
+                Err(e) => tracing::error!(error = %e, "voip recording settle sweep failed"),
             }
         }
 

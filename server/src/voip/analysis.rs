@@ -105,11 +105,17 @@ pub async fn settle_ai_tasks(pool: &Pool, limit: i64) -> Result<usize, sqlx::Err
 
     // 3. How the run ended. `verdict` is the job's own reason, or `interrupted` when the job
     //    is gone or silent. A job that says `done` with no stored result is the one case
-    //    that is NOT retried: it was charged, and running it again would charge again.
+    //    that is NOT retried: it was charged, and running it again would charge again. The
+    //    ledger has the last word on that, because charging and saving are two steps and a
+    //    process can die between them.
     moved += sqlx::query(
         "WITH v AS (
             SELECT t.call_id, t.feature, t.attempts,
-                   CASE WHEN j.status = 'failed' THEN COALESCE(j.error, 'groq')
+                   CASE WHEN EXISTS (SELECT 1 FROM credit_transactions ct
+                                      WHERE ct.session_id = c.session_id
+                                        AND ct.feature = 'ai_' || t.feature)
+                             THEN 'result_not_saved'
+                        WHEN j.status = 'failed' THEN COALESCE(j.error, 'groq')
                         WHEN j.status = 'done' THEN 'result_not_saved'
                         ELSE 'interrupted' END AS verdict
               FROM voip_ai_tasks t

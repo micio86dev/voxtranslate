@@ -430,6 +430,17 @@ pub async fn phone_room(pool: &Pool, room: &str) -> Result<Option<PhoneRoom>, sq
     }))
 }
 
+/// Whether a call has finished. A call that no longer exists has.
+pub async fn call_is_over(pool: &Pool, call_id: Uuid) -> Result<bool, sqlx::Error> {
+    let over: Option<bool> = sqlx::query_scalar(
+        "SELECT status IN ('completed', 'failed') FROM voip_calls WHERE id = $1",
+    )
+    .bind(call_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(over.unwrap_or(true))
+}
+
 /// Whether `user_id` belongs to the organisation, in any role.
 pub async fn is_org_member(pool: &Pool, org_id: Uuid, user_id: Uuid) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
