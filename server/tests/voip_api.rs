@@ -6002,6 +6002,7 @@ async fn the_first_person_to_answer_gets_the_call_and_the_rest_are_told_so() {
 
 #[tokio::test]
 async fn a_call_nobody_answers_becomes_a_missed_call_rather_than_ringing_for_ever() {
+    let _serial = SWEEP_LOCK.lock().await;
     // Only a clock can notice an absence — the same reasoning `fail_stalled_calls` is
     // built on.
     let srv = srv!();
@@ -6060,6 +6061,11 @@ fn answered(srv: &Server, leg: &str) -> bool {
         .iter()
         .any(|c| matches!(c, voxtranslate_server::telephony::mock::MockCommand::Answer(l) if l.as_str() == leg))
 }
+
+/// `sweep_unanswered` takes EVERY due inbound call in the database, not just this test's,
+/// so two sweep tests running side by side steal each other's calls (the hangup lands on the
+/// other test's mock provider). They take turns instead.
+static SWEEP_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn hung_up(srv: &Server, leg: &str) -> bool {
     srv.provider
@@ -6132,6 +6138,7 @@ async fn a_carrier_retry_of_the_same_incoming_call_does_not_create_or_ring_twice
 
 #[tokio::test]
 async fn the_sweep_does_not_close_a_call_somebody_has_just_answered() {
+    let _serial = SWEEP_LOCK.lock().await;
     let srv = srv!();
     let (owner, jwt) = user(&srv).await;
     let org = make_org(&srv, owner, "owner").await;
@@ -6164,6 +6171,7 @@ async fn the_sweep_does_not_close_a_call_somebody_has_just_answered() {
 
 #[tokio::test]
 async fn a_call_nobody_picks_up_and_that_is_not_taken_as_a_message_is_never_answered() {
+    let _serial = SWEEP_LOCK.lock().await;
     let srv = srv!();
     let (owner, jwt) = user(&srv).await;
     let org = make_org(&srv, owner, "owner").await;
@@ -6206,6 +6214,7 @@ async fn a_call_nobody_picks_up_and_that_is_not_taken_as_a_message_is_never_answ
 
 #[tokio::test]
 async fn after_hours_the_closed_action_decides_not_the_no_answer_routing() {
+    let _serial = SWEEP_LOCK.lock().await;
     // The routing says voicemail (the default); the hours say refuse. A caller ringing at
     // 3am must get what the OFFICE configured for being closed, and nothing else.
     let Some(srv) = setup_recording().await else {
@@ -6404,6 +6413,7 @@ async fn telephony_analytics_is_an_admin_view_and_stops_at_the_org_boundary() {
 
 #[tokio::test]
 async fn voicemail_obeys_the_orgs_recording_policy() {
+    let _serial = SWEEP_LOCK.lock().await;
     // `capture_intent` calls itself "intersection, never union" and gates every outbound
     // recording on it. The voicemail path walked straight past it: an org with recording
     // switched OFF still had its callers recorded, because `no_answer_action = 'voicemail'`
@@ -6507,6 +6517,7 @@ async fn allow_recording(srv: &Server, org: Uuid) {
 
 #[tokio::test]
 async fn an_unanswered_call_takes_a_message_and_then_closes_it() {
+    let _serial = SWEEP_LOCK.lock().await;
     // Spec 0116 R4 promised voicemail, and the first cut of the sweep only marked the call
     // missed. This is the sweep's two passes: take the message, then close it — and the
     // second pass must not replay the prompt, which is what `missed` guards.
