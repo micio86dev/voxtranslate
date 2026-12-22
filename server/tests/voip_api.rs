@@ -4217,9 +4217,8 @@ async fn only_the_calling_organisation_enters_a_phone_room_and_the_call_is_what_
             .await
             .unwrap();
     assert_eq!(personal, 0, "no personal meter is opened for a phone call");
-    drop(ws);
-
-    // Over is over: a finished call's room is not reopened by whoever still has its name.
+    // Over is over, for whoever is still inside and for whoever still has the name.
+    let mut ws = ws;
     sqlx::query("UPDATE voip_calls SET status = 'completed', ended_at = now() WHERE id = $1")
         .bind(call)
         .execute(&srv.pool)
@@ -4227,6 +4226,21 @@ async fn only_the_calling_organisation_enters_a_phone_room_and_the_call_is_what_
         .unwrap();
     let (first, _ws) = join_ws(&srv, &room, Some(&jwt)).await;
     assert_eq!(first["code"], "call_ended", "{first}");
+    {
+        use futures::StreamExt;
+        let mut told = false;
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            while let Some(Ok(m)) = ws.next().await {
+                told |= m.to_text().is_ok_and(|t| t.contains("phone_call_ended"));
+            }
+        })
+        .await;
+        assert!(
+            closed.is_ok(),
+            "the room outlived the call that paid for it"
+        );
+        assert!(told, "and said why");
+    }
 
     // A room that merely looks like one is an ordinary room.
     let (first, _ws) = join_ws(&srv, &format!("ph-{}", Uuid::new_v4().simple()), None).await;
@@ -4363,6 +4377,77 @@ async fn a_reconciled_call_teaches_the_next_quote_its_price_and_drops_the_stale_
         "provider_rate_per_min",
     ] {
         assert!(detail.get(k).is_none(), "{k} must stay server-side");
+    }
+}
+
+#[tokio::test]
+async fn being_called_never_sets_the_price_of_calling_and_an_old_verdict_is_revisited() {
+    let srv = srv!();
+    let (owner, _) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    let provider = srv.provider.clone().unwrap();
+    let d = |s: &str| Decimal::from_str_exact(s).unwrap();
+    let prefix = format!("39346{:04}", rand_suffix() % 10_000);
+    sqlx::query(
+        "INSERT INTO voip_rates (provider, prefix, description, cost_per_minute, fetched_at)
+         VALUES ('mock', $1, 'IT test', 0.004, now() - interval '2 days')
+         ON CONFLICT (provider, prefix, origination) DO NOTHING",
+    )
+    .bind(&prefix)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+    for direction in ["inbound", "outbound"] {
+        let call = make_call(&srv, org, owner).await;
+        let leg = LegId::new(format!("leg-{call}"));
+        // As an older server left it, after the migration had already cleared it.
+        sqlx::query(
+            "UPDATE voip_calls SET direction = $2, recipient_e164 = $3, ended_at = now(),
+                    duration_seconds = 60, customer_charge_usd = 1, provider_leg_ids = ARRAY[$4],
+                    provider_cost_status = 'unavailable',
+                    provider_cost_reason = 'provider_cost_not_exposed'
+              WHERE id = $1",
+        )
+        .bind(call)
+        .bind(direction)
+        .bind(format!("+{prefix}123"))
+        .bind(leg.as_str())
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+        provider.set_cdr(
+            &leg,
+            voxtranslate_server::telephony::Cdr {
+                leg_id: leg.clone(),
+                billed_seconds: 60,
+                cost: d("0.0035"),
+                rate_per_minute: Some(d("0.0035")),
+                codec: None,
+                hangup_cause: None,
+            },
+        );
+        voxtranslate_server::voip::cost::reconcile_costs(
+            &srv.pool,
+            provider.as_ref(),
+            &srv.state.config,
+            20,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            call_field(&srv, call, "provider_cost_status")
+                .await
+                .as_deref(),
+            Some("reconciled"),
+            "{direction}"
+        );
+        let learned: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM voip_rate_observations WHERE prefix = $1")
+                .bind(&prefix)
+                .fetch_one(&srv.pool)
+                .await
+                .unwrap();
+        assert_eq!(learned, i64::from(direction == "outbound"), "{direction}");
     }
 }
 
@@ -4745,6 +4830,23 @@ async fn an_analysis_whose_process_died_is_retried_then_reported_never_left_runn
             "{f}"
         );
     }
+    // Charged, then killed before the result was stored: running it again would charge again.
+    sqlx::query(
+        "INSERT INTO credit_transactions (user_id, amount, kind, balance_after, feature, session_id)
+         SELECT user_id, -0.05, 'ai_sentiment', 0, 'ai_sentiment', session_id
+           FROM voip_calls WHERE id = $1",
+    )
+    .bind(call)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+    running(&srv, call, "sentiment", 1, None).await;
+    settle_ai(&srv).await;
+    let (status, error, _) = ai_task(&srv, call, "sentiment").await;
+    assert_eq!(
+        (status.as_str(), error.as_deref()),
+        ("failed", Some("result_not_saved"))
+    );
     // Out of attempts: it ends, with its reason.
     running(&srv, call, "report", 3, Some(("pending", ""))).await;
     settle_ai(&srv).await;

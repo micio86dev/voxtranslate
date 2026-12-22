@@ -17,6 +17,12 @@ use crate::transcripts::{EventKind, TranscriptEvent};
 /// How long after hangup a recording may still be on its way before we go and look for it.
 const RECORDING_WAIT_MINS: i32 = 10;
 
+/// Lookups per pass: they are network calls inside the sweep that also ends overrunning calls.
+const MAX_PER_PASS: i64 = 10;
+
+/// After this long a recording nobody can find is reported as not delivered.
+const RECORDING_GIVE_UP_HOURS: i32 = 24;
+
 /// While a transcript is being rebuilt, `transcription_reason` says so, which is also what
 /// keeps the settle sweep from calling it empty in the meantime.
 pub const FROM_RECORDING: &str = "from_recording";
@@ -45,19 +51,21 @@ pub async fn settle_recordings(
     .await?
     .rows_affected() as usize;
 
-    let due: Vec<(Uuid, Vec<String>)> = sqlx::query_as(
-        "SELECT id, provider_leg_ids FROM voip_calls
+    let due: Vec<(Uuid, Vec<String>, bool)> = sqlx::query_as(
+        "SELECT id, provider_leg_ids, ended_at < now() - make_interval(hours => $3)
+           FROM voip_calls
           WHERE recording_status = 'recording' AND status IN ('completed', 'failed')
             AND ended_at < now() - make_interval(mins => $1)
-          ORDER BY ended_at LIMIT $2",
+          ORDER BY updated_at LIMIT $2",
     )
     .bind(RECORDING_WAIT_MINS)
-    .bind(limit.clamp(1, 100))
+    .bind(limit.clamp(1, MAX_PER_PASS))
+    .bind(RECORDING_GIVE_UP_HOURS)
     .fetch_all(pool)
     .await?;
 
     let mut moved = never;
-    for (call_id, legs) in due {
+    for (call_id, legs, give_up) in due {
         let mut found = None;
         let mut asked = true;
         for leg in &legs {
@@ -88,7 +96,15 @@ pub async fn settle_recordings(
                 .execute(pool)
                 .await?
             }
-            (None, true) => {
+            (None, false) if !give_up => {
+                // To the back of the queue, and no more questions this minute.
+                sqlx::query("UPDATE voip_calls SET updated_at = now() WHERE id = $1")
+                    .bind(call_id)
+                    .execute(pool)
+                    .await?;
+                break;
+            }
+            (None, _) => {
                 tracing::error!(
                     code = "voip_recording_not_delivered",
                     %call_id,
@@ -104,7 +120,6 @@ pub async fn settle_recordings(
                 .execute(pool)
                 .await?
             }
-            (None, false) => continue,
         };
         moved += done.rows_affected() as usize;
     }
