@@ -7869,7 +7869,7 @@ async fn a_caller_who_could_not_be_told_is_never_recorded_and_costs_nothing() {
     let leg = format!("leg-{}", Uuid::new_v4());
     ring_us(&srv, &leg, &format!("+3932{:07}", rand_suffix()), &ours).await;
     sqlx::query(
-        "UPDATE voip_calls SET ring_deadline_at = now() - interval '1 minute' WHERE org_id = $1",
+        "UPDATE voip_calls SET consent_policy = 'notice_only', ring_deadline_at = now() - interval '1 minute' WHERE org_id = $1",
     )
     .bind(org)
     .execute(&srv.pool)
@@ -7905,6 +7905,56 @@ async fn a_caller_who_could_not_be_told_is_never_recorded_and_costs_nothing() {
 }
 
 #[tokio::test]
+async fn a_number_that_asks_for_a_key_never_records_a_message_without_it() {
+    let _serial = SWEEP_LOCK.lock().await;
+    let Some(srv) = setup_recording().await else {
+        eprintln!("skipping — no DATABASE_URL");
+        return;
+    };
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing(&srv, org, &jwt, 5).await;
+    allow_recording(&srv, org).await;
+    // No routing row: the documented defaults are voicemail and `press_key`.
+    let ours = inbound_number(&srv, org).await;
+    let leg = format!("leg-{}", Uuid::new_v4());
+    ring_us(&srv, &leg, &format!("+3932{:07}", rand_suffix()), &ours).await;
+    sqlx::query(
+        "UPDATE voip_calls SET ring_deadline_at = now() - interval '1 minute' WHERE org_id = $1",
+    )
+    .bind(org)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+    let provider = srv.provider.as_ref().expect("mock");
+    voxtranslate_server::voip::inbound::sweep_unanswered(
+        &srv.state,
+        &srv.pool,
+        provider.as_ref(),
+        10_000,
+    )
+    .await
+    .unwrap();
+    let row: (String, String, Option<String>) = sqlx::query_as(
+        "SELECT status, recording_status, failure_reason FROM voip_calls WHERE org_id = $1",
+    )
+    .bind(org)
+    .fetch_one(&srv.pool)
+    .await
+    .unwrap();
+    assert_eq!(row.0, "completed");
+    assert_eq!(row.1, "none");
+    assert_eq!(row.2.as_deref(), Some("voicemail_needs_notice_only"));
+    let commands = provider.commands();
+    assert!(!commands
+        .iter()
+        .any(|c| matches!(c, MockCommand::StartRecording(l, _) if l.as_str() == leg)));
+    assert!(commands
+        .iter()
+        .any(|c| matches!(c, MockCommand::Hangup(l) if l.as_str() == leg)));
+}
+
+#[tokio::test]
 async fn an_unanswered_call_takes_a_message_and_then_closes_it() {
     let _serial = SWEEP_LOCK.lock().await;
     // Spec 0116 R4 promised voicemail, and the first cut of the sweep only marked the call
@@ -7928,7 +7978,7 @@ async fn an_unanswered_call_takes_a_message_and_then_closes_it() {
     sqlx::query(
         "INSERT INTO voip_number_routing (number_id, org_id, no_answer_action, record,
                                           transcribe, consent_policy)
-         VALUES ($1, $2, 'voicemail', TRUE, TRUE, 'press_key')",
+         VALUES ($1, $2, 'voicemail', TRUE, TRUE, 'notice_only')",
     )
     .bind(number_id)
     .bind(org)

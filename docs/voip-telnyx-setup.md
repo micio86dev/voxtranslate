@@ -361,7 +361,8 @@ the carrier's rating is final, or why it is not yet (`provider_cost_not_exposed`
 
 A caller hears ringing until somebody answers in the dialer. The call is priced like an outgoing one,
 with credits held before the line is connected; no credits means it is not connected. A message left
-on voicemail is held for two minutes of line and recording. Forwarding is not available: the carrier
+on voicemail is held for two minutes of line and recording, and is taken only on a number whose consent
+is set to notice only: the message path speaks a notice but cannot ask for the key. Forwarding is not available: the carrier
 adapter has no way to bridge two legs, and no hold covers the second one.
 
 ## Compliance and go-live checklist
