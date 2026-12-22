@@ -1004,6 +1004,7 @@ impl TelephonyProvider for MockTelephonyProvider {
                 recording_id: parsed.recording_id.clone().filter(|id| !id.is_empty()),
                 duration_secs: parsed.duration_secs.unwrap_or_default(),
             },
+            "gather_timed_out" => ProviderEventKind::GatherTimedOut,
             "dtmf" => match parsed.digit {
                 Some(d) => ProviderEventKind::Dtmf { digit: d },
                 None => {

@@ -2300,21 +2300,41 @@ pub async fn inbound_webhook(
                 }
             }
 
-            // A keypad digit while a consent gate is open is the recipient answering.
-            if let (
-                webhook::Ingest::Recorded { call_id, .. },
-                crate::telephony::ProviderEventKind::Dtmf { digit },
-            ) = (&outcome, &event.kind)
-            {
-                match crate::voip::disclosure::on_dtmf(
-                    pool,
-                    provider,
+            // A keypad digit while a consent gate is open is the recipient answering, and so
+            // is the carrier giving up on one.
+            let answer = match (&outcome, &event.kind) {
+                (
+                    webhook::Ingest::Recorded { call_id, .. },
+                    crate::telephony::ProviderEventKind::Dtmf { digit },
+                ) => Some((
                     *call_id,
-                    &event.leg_id,
-                    *digit,
-                )
-                .await
-                {
+                    crate::voip::disclosure::on_dtmf(
+                        pool,
+                        provider,
+                        *call_id,
+                        &event.leg_id,
+                        *digit,
+                        event.occurred_at,
+                    )
+                    .await,
+                )),
+                (
+                    webhook::Ingest::Recorded { call_id, .. },
+                    crate::telephony::ProviderEventKind::GatherTimedOut,
+                ) => Some((
+                    *call_id,
+                    crate::voip::disclosure::on_timeout(
+                        pool,
+                        provider,
+                        *call_id,
+                        Some(&event.leg_id),
+                    )
+                    .await,
+                )),
+                _ => None,
+            };
+            if let Some((call_id, settled)) = answer {
+                match settled {
                     // The gate is settled, so the engine session can finally be opened —
                     // knowing whether it may keep words. `EndCall` is the one outcome that
                     // arms nothing: the recipient refused and org policy says the call ends.
@@ -2325,7 +2345,7 @@ pub async fn inbound_webhook(
                                 &state,
                                 vcfg,
                                 provider,
-                                *call_id,
+                                call_id,
                                 &event.leg_id,
                             )
                             .await;

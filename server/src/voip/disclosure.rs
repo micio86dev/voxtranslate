@@ -233,6 +233,7 @@ pub async fn on_dtmf(
     call_id: Uuid,
     leg: &LegId,
     digit: char,
+    pressed_at: DateTime<Utc>,
 ) -> Result<Option<AfterConsent>, sqlx::Error> {
     let Some(row) = load(pool, call_id).await? else {
         return Ok(None);
@@ -245,27 +246,88 @@ pub async fn on_dtmf(
     // Whatever was being said is over: the recipient has answered. Done before anything
     // that can fail or wait, so the announcement stops as close to the keypress as the
     // provider allows. Best effort — the combined command usually stopped it already.
+    let heard_at = Utc::now();
+    let asked = std::time::Instant::now();
     let _ = provider.stop_playback(leg).await;
+    let stop_ms = i32::try_from(asked.elapsed().as_millis()).unwrap_or(i32::MAX);
+    // The two clocks are the carrier's and ours; a small skew can make this negative, and a
+    // negative delay is not a fact about anything.
+    let delay_ms =
+        i32::try_from((heard_at - pressed_at).num_milliseconds().max(0)).unwrap_or(i32::MAX);
 
     let status = consent::on_digit(digit, ACCEPT_DIGITS);
     let updated = sqlx::query(
         "UPDATE voip_calls
          SET consent_status = $2, consent_received_at = now(), consent_method = 'dtmf',
+             consent_key_pressed_at = $3, consent_stop_ms = $4, consent_key_delay_ms = $5,
              updated_at = now()
          WHERE id = $1 AND consent_status = 'pending'
          RETURNING id",
     )
     .bind(call_id)
     .bind(status.as_str())
+    .bind(pressed_at)
+    .bind(stop_ms)
+    .bind(delay_ms)
     .fetch_optional(pool)
     .await?;
     if updated.is_none() {
         // Someone else resolved it between the read and the write. Theirs stands.
         return Ok(None);
     }
+    // One line per answered question. WHICH key is not in it: here it is only ever a yes or a
+    // no, and the outcome says that.
+    tracing::info!(
+        %call_id,
+        outcome = status.as_str(),
+        method = "dtmf",
+        key_pressed_at = %pressed_at,
+        key_delay_ms = delay_ms,
+        prompt_stop_ms = stop_ms,
+        "consent question answered"
+    );
 
     let action = consent::after(status, row.refused);
     act(pool, provider, call_id, leg, action, &row).await?;
+    Ok(Some(action))
+}
+
+/// Close one call's gate because nobody answered it. `None` = it was already settled.
+///
+/// Called by the carrier's own "stopped waiting" event, and by the sweep below for when that
+/// event never comes. Whichever is first wins.
+pub async fn on_timeout(
+    pool: &Pool,
+    provider: &dyn TelephonyProvider,
+    call_id: Uuid,
+    leg: Option<&LegId>,
+) -> Result<Option<AfterConsent>, sqlx::Error> {
+    let Some(row) = load(pool, call_id).await? else {
+        return Ok(None);
+    };
+    let updated = sqlx::query(
+        "UPDATE voip_calls
+         SET consent_status = 'timeout', consent_received_at = now(),
+             consent_method = 'timeout', updated_at = now()
+         WHERE id = $1 AND consent_status = 'pending'
+         RETURNING id",
+    )
+    .bind(call_id)
+    .fetch_optional(pool)
+    .await?;
+    if updated.is_none() {
+        return Ok(None);
+    }
+    tracing::info!(
+        %call_id,
+        outcome = ConsentStatus::Timeout.as_str(),
+        method = "timeout",
+        "consent question answered"
+    );
+    let action = consent::after(ConsentStatus::Timeout, row.refused);
+    if let Some(leg) = leg {
+        act(pool, provider, call_id, leg, action, &row).await?;
+    }
     Ok(Some(action))
 }
 
@@ -300,33 +362,15 @@ pub async fn time_out_pending_consent(
     for r in rows {
         let call_id: Uuid = r.try_get("id")?;
         let legs: Option<String> = r.try_get("legs")?;
-        let Some(row) = load(pool, call_id).await? else {
-            continue;
-        };
-
-        let updated = sqlx::query(
-            "UPDATE voip_calls
-             SET consent_status = 'timeout', consent_received_at = now(),
-                 consent_method = 'timeout', updated_at = now()
-             WHERE id = $1 AND consent_status = 'pending'
-             RETURNING id",
-        )
-        .bind(call_id)
-        .fetch_optional(pool)
-        .await?;
-        if updated.is_none() {
-            continue;
-        }
-
-        let action = consent::after(ConsentStatus::Timeout, row.refused);
         let leg = legs
             .as_deref()
             .and_then(|l| l.split(',').next_back())
             .filter(|l| !l.is_empty())
             .map(LegId::new);
+        let Some(action) = on_timeout(pool, provider, call_id, leg.as_ref()).await? else {
+            continue;
+        };
         if let Some(leg) = leg {
-            act(pool, provider, call_id, &leg, action, &row).await?;
-
             // The gate is settled, so the audio path can finally be armed. Nobody answered
             // and nothing will be captured, but the two people are still on the telephone
             // and are entitled to the translation they are being charged for.

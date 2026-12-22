@@ -357,6 +357,8 @@ pub enum ProviderEventKind {
     Dtmf {
         digit: char,
     },
+    /// We asked for a key and the carrier stopped waiting without getting one.
+    GatherTimedOut,
     /// An event type we do not model. Recorded (so the ledger is complete and the
     /// redelivery is absorbed) but it moves nothing. Kept as a variant rather than
     /// dropped, because silently discarding an unknown event is how you find out later

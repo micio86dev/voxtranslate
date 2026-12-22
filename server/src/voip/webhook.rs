@@ -1018,6 +1018,7 @@ fn lifecycle_event(kind: &ProviderEventKind) -> Option<CallEvent> {
         | ProviderEventKind::RecordingFailed
         | ProviderEventKind::RecordingSaved { .. }
         | ProviderEventKind::Dtmf { .. }
+        | ProviderEventKind::GatherTimedOut
         | ProviderEventKind::Unhandled { .. } => return None,
         // An incoming call has no lifecycle to move: there is no call row yet. Admission
         // creates one (`inbound::admit`), and the events that follow drive it from there.
@@ -1048,6 +1049,7 @@ fn event_type_name(kind: &ProviderEventKind) -> String {
         ProviderEventKind::RecordingFailed => "recording_failed".into(),
         ProviderEventKind::RecordingSaved { .. } => "recording_saved".into(),
         ProviderEventKind::Dtmf { .. } => "dtmf".into(),
+        ProviderEventKind::GatherTimedOut => "gather_timed_out".into(),
         ProviderEventKind::Incoming { .. } => "incoming".into(),
         // Kept verbatim so a renamed provider event shows up in analytics as itself.
         ProviderEventKind::Unhandled { raw_type } => format!("unhandled:{raw_type}"),
