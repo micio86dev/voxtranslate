@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "Opkalds-ID",
   "phoneCallerIdPlaceholder": "Organisationens standard",
   "phonePricePerMinute": "{price} pr. minut",
+  "phoneStartedMinute": "Heraf {price} pr. påbegyndt minut; resten pr. sekund.",
   "phoneCallButton": "Ring",
   "phoneDialingButton": "Ringer…",
   "phoneMicRequired": "Tillad mikrofonadgang for at foretage opkaldet.",

@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "የደውለው መለያ",
   "phoneCallerIdPlaceholder": "የድርጅቱ ነባር",
   "phonePricePerMinute": "{price} በደቂቃ",
+  "phoneStartedMinute": "ከዚህ ውስጥ {price} ለእያንዳንዱ ለተጀመረ ደቂቃ ይከፈላል፤ ቀሪው በሰከንድ።",
   "phoneCallButton": "ደውል",
   "phoneDialingButton": "ደውል…",
   "phoneMicRequired": "ይህን ደውል ለማድረግ የሞክር መደበኛ ይፈቅዱ",

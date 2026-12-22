@@ -6,8 +6,8 @@
 
 Both tiers earn 27.3% gross on every destination. After payment fees, hosting and support, a call to a
 Spanish mobile keeps about **18% on Standard and 21% on Premium**. The 20% floor holds on the carrier leg
-of every destination by construction. Two things can break it: a carrier that bills whole minutes on very
-short calls, and an AI cost that differs from the one configured.
+of every destination by construction, and on calls of any length because the network is charged per started
+minute, as the carrier bills it. An AI cost that differs from the one configured can still break it.
 
 ## Per minute and per 10-minute call
 
@@ -20,7 +20,8 @@ Spanish mobile at 0.0211 unless stated. `Net` is after the assumed costs below.
 | Premium | 0.1006 | 0.1383 | 27.3% | 1.39 | 139 | 20.8% |
 | Premium, recorded | 0.1026 | 0.1410 | 27.3% | 1.42 | 142 | 20.8% |
 
-Price = cost x 1.10 (safety buffer) / 0.80 (20% margin) = cost x 1.375, per second, total rounded up to a credit.
+Price = cost x 1.10 (safety buffer) / 0.80 (20% margin) = cost x 1.375. The network part (carrier, Voice API, streaming) is charged per
+started minute, the rest by the second, and the total rounded up to a credit.
 
 ## Destination sensitivity
 
@@ -54,14 +55,30 @@ Above 1.00/min for the carrier the call is refused. Cheap destinations earn leas
 
 - **Stale rate.** Past 30 days a price carries 25% more on the carrier leg: Premium 0.1456 instead of 0.1383. It is
   extra margin for us and extra cost for the customer. A new deck, or one reconciled call to that prefix, removes it.
-- **Whole-minute billing.** The 31-second Premium call was charged 0.08. If the carrier bills per second it cost
-  0.052 (35% margin); per minute, 0.065 (19%). The same call on Standard is charged 0.03 and would cost 0.030: nothing
-  is earned. The first reconciled call shows which it is.
+- **Whole-minute billing.** Seen on the first reconciled call: 60 s invoiced for 31 s, at 0.0240/min. Charged by the second,
+  that call earned about 15% on Premium and lost money on Standard. Charged per started minute, the table below holds.
+- **Recording on short calls.** Recording is still charged by the second. If the carrier bills it by the whole minute, a short
+  recorded call costs us up to 0.002 more than modelled.
 - **Failed calls** are not charged. An unanswered call normally costs nothing at the carrier; not verified on our invoice.
 - **Rounding up** adds half a credit per call on average: noticeable on short calls, nothing on long ones.
 - **Free credit.** 2.00 given away costs us 1.45. It takes about 51 paid Premium minutes, or 175 Standard ones, to earn it back.
 - **AI cost risk.** Gross margin reaches zero if the AI costs 1.5 times the configured figure on Premium, 2.8 times on Standard.
 - **VAT** is collected and passed on. Corporate tax is outside this document.
+
+## Short calls
+
+Spanish mobile at the invoiced 0.0240/min, carrier and streaming costed by the whole minute.
+
+| | Seconds | Our cost | Charged | Gross margin |
+|---|---|---|---|---|
+| Standard | 5 | 0.0301 | 0.05 | 39.8% |
+| Standard | 31 | 0.0332 | 0.05 | 33.6% |
+| Standard | 61 | 0.0663 | 0.10 | 33.7% |
+| Standard | 130 | 0.1041 | 0.15 | 30.6% |
+| Premium | 5 | 0.0356 | 0.05 | 28.7% |
+| Premium | 31 | 0.0677 | 0.10 | 32.3% |
+| Premium | 61 | 0.1342 | 0.19 | 29.4% |
+| Premium | 130 | 0.2488 | 0.35 | 28.9% |
 
 ## What a credit is sold for
 
@@ -77,4 +94,4 @@ default is 100: **1.00 per credit**. Two consequences:
 
 1. `GEMINI_COST_PER_MINUTE` in production, against a Google invoice.
 2. `ORG_CREDIT_UNIT_CENTS` in production.
-3. Whether Telnyx bills this route per second or per minute, and how it itemises Voice API, streaming and recording.
+3. How Telnyx itemises Voice API, streaming and recording, and whether it bills each by the whole minute.

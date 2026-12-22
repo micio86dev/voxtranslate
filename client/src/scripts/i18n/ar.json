@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "معرّف المتصل",
   "phoneCallerIdPlaceholder": "الافتراضي للمنظمة",
   "phonePricePerMinute": "{price} لكل دقيقة",
+  "phoneStartedMinute": "منها {price} عن كل دقيقة تبدأ؛ والباقي بالثانية.",
   "phoneCallButton": "اتصال",
   "phoneDialingButton": "جاري الاتصال…",
   "phoneMicRequired": "اسمح بالوصول إلى الميكروفون لإجراء هذا الاتصال.",

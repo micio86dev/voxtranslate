@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "来电显示",
   "phoneCallerIdPlaceholder": "组织默认",
   "phonePricePerMinute": "{price} / 分钟",
+  "phoneStartedMinute": "其中 {price} 按每开始一分钟计费，其余按秒计费。",
   "phoneCallButton": "拨打",
   "phoneDialingButton": "正在拨号…",
   "phoneMicRequired": "请允许使用麦克风以拨打此电话。",

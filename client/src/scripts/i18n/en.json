@@ -829,6 +829,7 @@
   "phoneCallerIdLabel": "Caller ID",
   "phoneCallerIdPlaceholder": "Organisation default",
   "phonePricePerMinute": "{price} per minute",
+  "phoneStartedMinute": "Of which {price} for every minute started; the rest by the second.",
   "phoneCallButton": "Call",
   "phoneDialingButton": "Calling…",
   "phoneMicRequired": "Allow microphone access to place this call.",

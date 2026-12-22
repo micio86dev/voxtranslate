@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "ID pozivatelja",
   "phoneCallerIdPlaceholder": "Zadano za organizaciju",
   "phonePricePerMinute": "{price} po minuti",
+  "phoneStartedMinute": "Od toga {price} za svaku započetu minutu; ostatak po sekundi.",
   "phoneCallButton": "Pozovi",
   "phoneDialingButton": "Pozivanje…",
   "phoneMicRequired": "Dopustite pristup mikrofonu za slanje ovog poziva.",

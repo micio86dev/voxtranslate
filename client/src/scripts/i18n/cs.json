@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "Identifikátor volajícího",
   "phoneCallerIdPlaceholder": "Výchozí organizace",
   "phonePricePerMinute": "{price} za minutu",
+  "phoneStartedMinute": "Z toho {price} za každou započatou minutu; zbytek po sekundách.",
   "phoneCallButton": "Zavolat",
   "phoneDialingButton": "Zavolává se…",
   "phoneMicRequired": "Povolit přístup k mikrofonu pro uskutečnění hovoru.",

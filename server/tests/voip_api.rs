@@ -2203,6 +2203,13 @@ async fn the_quote_breakdown_adds_up_to_the_per_minute_price() {
     assert!(dec(&b["translation"]) > rust_decimal::Decimal::ZERO);
     assert!(dec(&b["destination"]) > rust_decimal::Decimal::ZERO);
     assert!(q["caller_id_options"].is_array(), "{q}");
+    // The network part is charged per started minute, and the dialer says how much that is.
+    let network = dec(&q["per_started_minute"]);
+    assert!(
+        network >= dec(&b["destination"]) + dec(&b["stale_margin"]),
+        "{q}"
+    );
+    assert!(network < dec(&q["price_per_minute"]), "{q}");
 }
 
 #[tokio::test]
@@ -2312,6 +2319,9 @@ async fn the_dialer_the_check_and_the_finished_call_tell_one_story_about_the_pri
         dec(&quoted["price_per_minute"]),
         dec(&detail["quoted_price_per_min"])
     );
+    let network = dec(&quoted["per_started_minute"]);
+    assert_eq!(network, dec(&checked["quote"]["per_started_minute"]));
+    assert_eq!(network, dec(&detail["quoted_per_started_minute"]));
     assert_eq!(
         quoted["reserve_credits"],
         checked["quote"]["reserve_credits"]

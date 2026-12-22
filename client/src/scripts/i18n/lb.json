@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "Ruf-ID",
   "phoneCallerIdPlaceholder": "Organisatiouns Standard",
   "phonePricePerMinute": "{price} pro Minutt",
+  "phoneStartedMinute": "Dovun {price} pro ugefaange Minutt; de Rescht no Sekonnen.",
   "phoneCallButton": "Oruffen",
   "phoneDialingButton": "Oruffen…",
   "phoneMicRequired": "Mikrofonn Zougang erlaabt fir dësen Aufruf ze maachen.",

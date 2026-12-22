@@ -284,6 +284,20 @@ pub struct Quote {
     pub estimated_minutes: i32,
 }
 
+impl Quote {
+    /// The part of `price_per_minute` charged for every minute *started*: the carrier's leg
+    /// and the audio transport, which the carrier bills us by the whole minute. A 31-second
+    /// call sold by the second lost money on that part. The rest is charged by the second.
+    pub fn per_started_minute(&self) -> Usd {
+        let total = self.cost.total();
+        if total <= Decimal::ZERO {
+            return Decimal::ZERO;
+        }
+        let network = self.cost.telephony + self.cost.media_streaming;
+        round_up(network * self.price_per_minute / total, MONEY_DP).min(self.price_per_minute)
+    }
+}
+
 /// Build a quote. `estimated_minutes` is the reservation horizon, not a promise about
 /// duration — the meter settles against reality afterwards (R10).
 pub fn quote(
@@ -412,6 +426,32 @@ pub fn owed_usd(price_per_minute: Usd, seconds: u64) -> Usd {
 /// never below the quoted price (which is what keeps R7 true end to end).
 pub fn settle_credits(price_per_minute: Usd, seconds: u64) -> i32 {
     credits_ceil(owed_usd(price_per_minute, seconds))
+}
+
+/// Minutes started by a call of `seconds`: what a carrier that bills whole minutes counts.
+pub fn started_minutes(seconds: u64) -> u64 {
+    seconds.div_ceil(60)
+}
+
+/// What a call owes when `per_started_minute` of its price is charged by the started minute
+/// and the rest by the second. A whole number of minutes costs exactly the quoted price.
+pub fn owed_with_started_minutes(
+    price_per_minute: Usd,
+    per_started_minute: Usd,
+    seconds: u64,
+) -> Usd {
+    let network = per_started_minute.clamp(Decimal::ZERO, price_per_minute.max(Decimal::ZERO));
+    network * Decimal::from(started_minutes(seconds))
+        + owed_usd(price_per_minute - network, seconds)
+}
+
+/// Seconds a call is charged for. With a network part sold by the started minute, a fraction
+/// of a second is a second begun: a call that runs just past a minute counts the minute the
+/// carrier counts. A call quoted before that rule keeps whole seconds, as it was quoted.
+pub fn billable_seconds(elapsed: Duration, by_started_minute: bool) -> i32 {
+    let ms = elapsed.num_milliseconds().max(0);
+    let begun = if by_started_minute { 999 } else { 0 };
+    i32::try_from(ms.saturating_add(begun) / 1000).unwrap_or(i32::MAX)
 }
 
 // ---------------------------------------------------------------------------
@@ -574,6 +614,62 @@ pub fn usd_from_config(v: f64) -> Usd {
 
 #[cfg(test)]
 mod tests {
+    /// Spanish mobile at the invoiced rate, the call of 22 Dec 2026.
+    fn spain(translation: &str) -> ProviderCost {
+        ProviderCost {
+            telephony: "0.0240".parse().unwrap(),
+            translation: translation.parse().unwrap(),
+            media_streaming: "0.0055".parse().unwrap(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_short_call_keeps_the_floor_when_the_carrier_bills_whole_minutes() {
+        let policy = MarginPolicy::new("0.20".parse().unwrap(), "0.10".parse().unwrap()).unwrap();
+        for (translation, at_31_seconds) in [("0.0072", 5), ("0.074", 10)] {
+            let cost = spain(translation);
+            let q = quote(&policy, cost.clone(), 10).unwrap();
+            let network = q.per_started_minute();
+            assert_eq!(network, "0.040563".parse().unwrap());
+            for seconds in 1..=600u64 {
+                let owed = owed_with_started_minutes(q.price_per_minute, network, seconds);
+                let charged = credits_to_usd(credits_ceil(owed));
+                let incurred = (cost.telephony + cost.media_streaming)
+                    * Decimal::from(started_minutes(seconds))
+                    + owed_usd(cost.translation, seconds);
+                assert!(
+                    policy.is_respected(charged, incurred),
+                    "{translation} {seconds}s"
+                );
+            }
+            let owed = owed_with_started_minutes(q.price_per_minute, network, 31);
+            assert_eq!(credits_ceil(owed), at_31_seconds);
+        }
+    }
+
+    #[test]
+    fn whole_minutes_cost_the_quoted_price_and_no_rule_is_by_the_second() {
+        let (price, network): (Usd, Usd) =
+            ("0.050463".parse().unwrap(), "0.040563".parse().unwrap());
+        assert_eq!(
+            owed_with_started_minutes(price, network, 180),
+            price * Decimal::from(3)
+        );
+        assert_eq!(
+            owed_with_started_minutes(price, Decimal::ZERO, 31),
+            owed_usd(price, 31)
+        );
+        assert_eq!(owed_with_started_minutes(price, network, 0), Decimal::ZERO);
+    }
+
+    #[test]
+    fn a_begun_second_is_a_second() {
+        assert_eq!(billable_seconds(Duration::milliseconds(60_000), true), 60);
+        assert_eq!(billable_seconds(Duration::milliseconds(60_001), true), 61);
+        assert_eq!(billable_seconds(Duration::milliseconds(60_999), false), 60);
+        assert_eq!(billable_seconds(Duration::milliseconds(-5), true), 0);
+    }
 
     #[test]
     fn breakdown_lines_sum_exactly_to_the_price() {

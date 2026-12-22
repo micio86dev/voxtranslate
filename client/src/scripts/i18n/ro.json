@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "ID apelant",
   "phoneCallerIdPlaceholder": "Implicitul organizației",
   "phonePricePerMinute": "{price} pe minut",
+  "phoneStartedMinute": "Din care {price} pentru fiecare minut început; restul la secundă.",
   "phoneCallButton": "Sunați",
   "phoneDialingButton": "Se sună…",
   "phoneMicRequired": "Permiteți accesul la microfon pentru a efectua apelul.",

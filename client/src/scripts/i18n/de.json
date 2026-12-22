@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "Anruferkennung",
   "phoneCallerIdPlaceholder": "Standard der Organisation",
   "phonePricePerMinute": "{price} pro Minute",
+  "phoneStartedMinute": "Davon {price} pro angefangene Minute; der Rest sekundengenau.",
   "phoneCallButton": "Anrufen",
   "phoneDialingButton": "Wird angerufen…",
   "phoneMicRequired": "Mikrofonzugriff erlauben, um diesen Anruf zu tätigen.",

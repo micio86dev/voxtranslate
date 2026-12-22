@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "Identificador de llamada",
   "phoneCallerIdPlaceholder": "Predeterminado de la organización",
   "phonePricePerMinute": "{price} por minuto",
+  "phoneStartedMinute": "De los cuales {price} por cada minuto iniciado; el resto por segundo.",
   "phoneCallButton": "Llamar",
   "phoneDialingButton": "Llamando…",
   "phoneMicRequired": "Permite el acceso al micrófono para realizar esta llamada.",

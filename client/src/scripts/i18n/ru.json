@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "Номер абонента",
   "phoneCallerIdPlaceholder": "По умолчанию организации",
   "phonePricePerMinute": "{price} за минуту",
+  "phoneStartedMinute": "Из них {price} за каждую начатую минуту; остальное посекундно.",
   "phoneCallButton": "Позвонить",
   "phoneDialingButton": "Вызов…",
   "phoneMicRequired": "Разрешите доступ к микрофону для совершения звонка.",

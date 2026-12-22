@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "Skambintojo ID",
   "phoneCallerIdPlaceholder": "Organizacijos numatytasis",
   "phonePricePerMinute": "{price} per minutę",
+  "phoneStartedMinute": "Iš jų {price} už kiekvieną pradėtą minutę; likusi dalis už sekundes.",
   "phoneCallButton": "Skambinti",
   "phoneDialingButton": "Skambinama…",
   "phoneMicRequired": "Leiskite mikrofono prieigą, kad atliktumėte šį skambutį.",

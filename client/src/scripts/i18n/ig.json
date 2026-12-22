@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "Nọmba onye na-akpọ",
   "phoneCallerIdPlaceholder": "Ntọala ụlọ ọrụ",
   "phonePricePerMinute": "{price} kwa nkeji",
+  "phoneStartedMinute": "N'ime ya, {price} maka nkeji ọ bụla malitere; nke fọdụrụ site na sekọnd.",
   "phoneCallButton": "Kpọọ",
   "phoneDialingButton": "Na-akpọ…",
   "phoneMicRequired": "Kwe ka ịnweta microphone iji mee oku a.",

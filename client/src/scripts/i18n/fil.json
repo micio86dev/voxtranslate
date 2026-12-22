@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "Caller ID",
   "phoneCallerIdPlaceholder": "Default ng organisasyon",
   "phonePricePerMinute": "{price} kada minuto",
+  "phoneStartedMinute": "Kabilang dito ang {price} sa bawat nasimulang minuto; ang natitira ay kada segundo.",
   "phoneCallButton": "Tumawag",
   "phoneDialingButton": "Tumatawag…",
   "phoneMicRequired": "Payagan ang pag-access ng mikropono para magtawag.",

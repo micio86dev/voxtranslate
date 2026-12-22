@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "ਕਾਲਰ ID",
   "phoneCallerIdPlaceholder": "ਸੰਗਠਨ ਡਿਫਾਲਟ",
   "phonePricePerMinute": "{price} ਪ੍ਰਤੀ ਮਿੰਟ",
+  "phoneStartedMinute": "ਇਸ ਵਿੱਚੋਂ {price} ਹਰ ਸ਼ੁਰੂ ਹੋਏ ਮਿੰਟ ਲਈ; ਬਾਕੀ ਸਕਿੰਟ ਦੇ ਹਿਸਾਬ ਨਾਲ।",
   "phoneCallButton": "ਕਾਲ",
   "phoneDialingButton": "ਕਾਲ ਕਰ ਰਿਹਾ ਹੈ…",
   "phoneMicRequired": "ਇਸ ਕਾਲ ਨੂੰ ਕਰਨ ਲਈ ਮਾਈਕਰੋਫੋਨ ਦੀ ਪਹੁੰਚ ਦੀ ਆਗਿਆ ਦਿਓ।",

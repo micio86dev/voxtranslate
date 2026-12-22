@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "លេខសម្គាល់អ្នកហៅ",
   "phoneCallerIdPlaceholder": "លំនាំដើមរបស់អង្គភាព",
   "phonePricePerMinute": "{price} ក្នុងមួយនាទី",
+  "phoneStartedMinute": "ក្នុងនោះ {price} សម្រាប់រាល់នាទីដែលបានចាប់ផ្តើម នៅសល់គិតជាវិនាទី។",
   "phoneCallButton": "ហៅ",
   "phoneDialingButton": "កំពុងហៅ…",
   "phoneMicRequired": "អនុញ្ញាតឱ្យប្រើមីក្រូហ្វូនដើម្បីធ្វើការហៅនេះ",

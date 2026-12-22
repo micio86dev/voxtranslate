@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "Identificador d'usuari",
   "phoneCallerIdPlaceholder": "Predeterminat de l'organització",
   "phonePricePerMinute": "{price} per minut",
+  "phoneStartedMinute": "Dels quals {price} per cada minut començat; la resta per segon.",
   "phoneCallButton": "Truca",
   "phoneDialingButton": "Trucant…",
   "phoneMicRequired": "Permet l'accés al micròfon per realitzar aquesta trucada.",

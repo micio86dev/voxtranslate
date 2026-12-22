@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "Deituaren IDa",
   "phoneCallerIdPlaceholder": "Enpresaren lehenetsia",
   "phonePricePerMinute": "{price} minutu bakoitzeko",
+  "phoneStartedMinute": "Horietatik {price} hasitako minutu bakoitzeko; gainerakoa segundoko.",
   "phoneCallButton": "Deitu",
   "phoneDialingButton": "Deitzen...",
   "phoneMicRequired": "Baimendu mikrofonoaren sarbidea deitu honela.",

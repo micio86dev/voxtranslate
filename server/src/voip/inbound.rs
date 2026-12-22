@@ -655,12 +655,13 @@ pub async fn hold_for(
     };
     let (org_id, session_id): (Uuid, Uuid) = sqlx::query_as(
         "UPDATE voip_calls SET quoted_price_per_min = $2, provider_cost_quote = $3,
-                reserved_credits = $4 WHERE id = $1 RETURNING org_id, session_id",
+                reserved_credits = $4, quoted_per_started_minute = $5 WHERE id = $1 RETURNING org_id, session_id",
     )
     .bind(call_id)
     .bind(quote.price_per_minute)
     .bind(cost::cost_quote(&provider_cost))
     .bind(quote.reserve_credits)
+    .bind(quote.per_started_minute())
     .fetch_one(pool)
     .await?;
     Ok(

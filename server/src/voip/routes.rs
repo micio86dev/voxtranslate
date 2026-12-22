@@ -507,6 +507,8 @@ pub async fn quote(
         "destination": dest.masked(),
         "country": dest.region(),
         "price_per_minute": q.price_per_minute,
+        // How much of it is charged for every minute started; the rest is by the second.
+        "per_started_minute": q.per_started_minute(),
         "currency": "USD",
         "reserve_credits": q.reserve_credits,
         "estimated_minutes": q.estimated_minutes,
@@ -654,6 +656,7 @@ pub async fn diagnostics(
                     json!({
                         "ok": true,
                         "price_per_minute": qt.price_per_minute,
+                        "per_started_minute": qt.per_started_minute(),
                         "provider_cost_per_minute": qt.cost.total(),
                         "reserve_credits": qt.reserve_credits,
                         "estimated_minutes": qt.estimated_minutes,
@@ -1268,6 +1271,8 @@ struct CallDetailRow {
     ai_analysis_error: Option<String>,
     recording_error: Option<String>,
     quoted_price_per_min: Option<Decimal>,
+    /// The part of it charged per started minute. Null: charged entirely by the second.
+    quoted_per_started_minute: Option<Decimal>,
     /// `"pending"` until the provider rates the leg, then `"final"`.
     ///
     /// Deliberately a **status and not a number**. What the leg cost us
@@ -1330,7 +1335,7 @@ pub async fn detail(
                 c.provider, c.provider_region, c.billed_sec, c.provider_cost_reason,
                 c.recording_reason, c.transcription_reason, c.ai_analysis_reason,
                 c.ai_analysis_attempts, c.ai_analysis_error, c.recording_error,
-                c.quoted_price_per_min,
+                c.quoted_price_per_min, c.quoted_per_started_minute,
                 CASE WHEN c.actual_provider_cost_usd IS NULL THEN 'pending' ELSE 'final' END
                     AS cost_status,
                 c.recording_status,

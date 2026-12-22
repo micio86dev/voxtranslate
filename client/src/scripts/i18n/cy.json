@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "ID y ffonwr",
   "phoneCallerIdPlaceholder": "Rhagosodedir gan y sefydliad",
   "phonePricePerMinute": "{price} per minute",
+  "phoneStartedMinute": "O hyn, {price} am bob munud a ddechreuwyd; y gweddill fesul eiliad.",
   "phoneCallButton": "Ffoniwch",
   "phoneDialingButton": "Ffoniwyo…",
   "phoneMicRequired": "Rhowch ganiatâd i'r ffôn i ddefnyddio'r ffôn.",

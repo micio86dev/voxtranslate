@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "Αναγνωριστικό κλήσης",
   "phoneCallerIdPlaceholder": "Προεπιλογή οργανισμού",
   "phonePricePerMinute": "{price} ανά λεπτό",
+  "phoneStartedMinute": "Από αυτά, {price} για κάθε λεπτό που αρχίζει· τα υπόλοιπα ανά δευτερόλεπτο.",
   "phoneCallButton": "Καλέστε",
   "phoneDialingButton": "Κάλεσμα…",
   "phoneMicRequired": "Επιτρέψτε πρόσβαση μικροφώνου για να πραγματοποιήσετε το κλήση.",

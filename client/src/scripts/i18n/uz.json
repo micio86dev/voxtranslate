@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "Qo'ng'iroq qiluvchining IDsi",
   "phoneCallerIdPlaceholder": "Tashkilotning standart",
   "phonePricePerMinute": "{price} daqiqaga",
+  "phoneStartedMinute": "Shundan {price} har bir boshlangan daqiqa uchun; qolgani soniyalab.",
   "phoneCallButton": "Qo'ng'iroq qilish",
   "phoneDialingButton": "Qo'ng'iroq qilinmoqda…",
   "phoneMicRequired": "Ushbu qo'ng'iroqni amalga oshirish uchun mikrofon ruxsatini bering.",

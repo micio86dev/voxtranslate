@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "來電顯示",
   "phoneCallerIdPlaceholder": "組織預設",
   "phonePricePerMinute": "{price} / 分鐘",
+  "phoneStartedMinute": "其中 {price} 按每開始一分鐘計，其餘按秒計。",
   "phoneCallButton": "撥打",
   "phoneDialingButton": "撥打中…",
   "phoneMicRequired": "允許使用麥克風以進行此通話。",
