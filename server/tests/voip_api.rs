@@ -2155,6 +2155,80 @@ async fn diagnostics_show_the_raw_rate_the_markup_and_the_exact_caller_id() {
 }
 
 #[tokio::test]
+async fn an_enhanced_default_is_migrated_to_standard_with_a_notice_until_dismissed() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing(&srv, org, &jwt, 5).await;
+    let settings = format!(
+        "{}/api/business/organizations/{org}/voip/settings",
+        base(&srv)
+    );
+
+    // An org that stored Enhanced before it was taken off the phone.
+    sqlx::query("UPDATE voip_org_settings SET default_engine_id = 'cartesia' WHERE org_id = $1")
+        .bind(org)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    // The migration is idempotent, so running it again is exactly what a deploy does.
+    for _ in 0..2 {
+        sqlx::raw_sql(include_str!(
+            "../migrations/075_voip_default_engine_migration.sql"
+        ))
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    }
+
+    let s: Value = client()
+        .get(&settings)
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        s["default_engine_id"], "standard",
+        "never a pricier tier: {s}"
+    );
+    assert_eq!(s["default_engine_notice"]["from"], "cartesia", "{s}");
+    assert_eq!(s["default_engine_notice"]["to"], "standard", "{s}");
+
+    // Dismissing is an admin action, and it clears the notice for good.
+    let dismiss = client()
+        .delete(format!("{settings}/engine-notice"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dismiss.status(), 204);
+    let s2: Value = client()
+        .get(&settings)
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(s2["default_engine_notice"].is_null(), "{s2}");
+    assert_eq!(s2["default_engine_id"], "standard");
+
+    // And Enhanced can no longer be chosen again.
+    let put = client()
+        .put(&settings)
+        .bearer_auth(&jwt)
+        .json(&json!({"enabled": true, "home_country": "IT", "default_engine_id": "cartesia"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status(), 400, "Enhanced is meetings-only");
+}
+
+#[tokio::test]
 async fn a_different_attempt_key_is_a_different_call() {
     let srv = srv!();
     let (owner, jwt) = user(&srv).await;
