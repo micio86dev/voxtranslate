@@ -996,6 +996,9 @@ struct TelnyxPayload {
     digit: Option<String>,
     #[serde(default)]
     digits: Option<String>,
+    /// How a gather ended: `valid`, `invalid`, `timeout`, `call_hangup`…
+    #[serde(default)]
+    status: Option<String>,
     #[serde(default)]
     recording_urls: Option<Value>,
     #[serde(default)]
@@ -1217,6 +1220,23 @@ fn normalise(body: &[u8]) -> Result<ProviderEvent, WebhookError> {
                 .map(|ms| ms / 1000)
                 .unwrap_or_default(),
         },
+        // The end of the wait for a consent key. A key that arrived here and not (yet) as its
+        // own event is the same answer — whichever lands first settles the gate, and the
+        // other finds it closed. No key and a timeout is an answer too, and hearing it from
+        // the carrier beats waiting for our own sweep to notice.
+        "call.gather.ended" => {
+            let p = &env.data.payload;
+            match (
+                p.digits.as_deref().and_then(|d| d.chars().next()),
+                p.status.as_deref(),
+            ) {
+                (Some(digit), _) => ProviderEventKind::Dtmf { digit },
+                (None, Some("timeout")) => ProviderEventKind::GatherTimedOut,
+                _ => ProviderEventKind::Unhandled {
+                    raw_type: "call.gather.ended".into(),
+                },
+            }
+        }
         "call.dtmf.received" => {
             let raw = env
                 .data
@@ -3063,6 +3083,41 @@ mod tests {
         // Japanese must not take the process down on the error path.
         let d = error_detail(&"あ".repeat(4000));
         assert!(d.len() <= MAX_ERROR_DETAIL);
+    }
+
+    #[test]
+    fn the_end_of_a_gather_is_an_answer_whichever_way_it_ended() {
+        let ended = |payload: Value| {
+            let mut p = json!({ "call_control_id": "v3:x" });
+            p.as_object_mut()
+                .unwrap()
+                .extend(payload.as_object().unwrap().clone());
+            normalise(
+                json!({ "data": { "id": "e", "event_type": "call.gather.ended",
+                                  "occurred_at": "2026-12-22T13:31:30Z", "payload": p } })
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap()
+            .kind
+        };
+        assert_eq!(
+            ended(json!({ "digits": "1", "status": "valid" })),
+            ProviderEventKind::Dtmf { digit: '1' }
+        );
+        assert_eq!(
+            ended(json!({ "digits": "", "status": "timeout" })),
+            ProviderEventKind::GatherTimedOut
+        );
+        // Hung up, or stopped by us: not an answer to anything.
+        assert!(matches!(
+            ended(json!({ "digits": "", "status": "call_hangup" })),
+            ProviderEventKind::Unhandled { .. }
+        ));
+        assert!(matches!(
+            ended(json!({})),
+            ProviderEventKind::Unhandled { .. }
+        ));
     }
 
     #[test]

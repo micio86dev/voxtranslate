@@ -27,7 +27,7 @@ then 0.25.0 / 1.72.0 for T10-T12. Runner: `cargo test`, vitest, `astro check`, P
 - [x] T5 (S5) one price breakdown everywhere, margin guardrail per destination
 - [x] T6 (S6) remove Enhanced from phone surfaces
 - [x] T7 (S7) operator audio in the dashboard; phone rooms are members-only and the call pays
-- [ ] T8 (S8) consent evidence
+- [x] T8 (S8) consent evidence: keypress time, delay, stop latency (migration 080)
 - [ ] T9 (S6) analytics
 - [ ] T10 (S9) numbers
 - [ ] T11 (S9) inbound without forward
@@ -56,3 +56,5 @@ All units run inline: they share `voip/webhook.rs`, `voip/routes.rs` and the das
   their personal balance on top of the organisation's per-minute price. Both pinned by
   `only_the_calling_organisation_enters_a_phone_room_and_the_call_is_what_pays`.
 - Age and terms consent is still required to speak in a room; the dialer now asks for it in place instead of failing.
+- T8: `consent_stop_ms` is our request to stop the prompt until Telnyx acknowledged it. The audible stop at the far end can only be
+  confirmed by the person listening.

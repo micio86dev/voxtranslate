@@ -3313,6 +3313,100 @@ async fn the_audio_path_opens_once_the_gate_is_answered() {
 }
 
 #[tokio::test]
+async fn the_answer_to_the_consent_question_is_kept_with_its_time_and_our_speed() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing_with_capture(&srv, org, &jwt).await;
+    type Evidence = (
+        String,
+        Option<String>,
+        Option<chrono::DateTime<chrono::Utc>>,
+        Option<i32>,
+        Option<i32>,
+    );
+    let evidence = |call: Uuid| {
+        let pool = srv.pool.clone();
+        async move {
+            let e: Evidence = sqlx::query_as(
+                "SELECT consent_status, consent_method, consent_key_pressed_at,
+                        consent_stop_ms, consent_key_delay_ms FROM voip_calls WHERE id = $1",
+            )
+            .bind(call)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            e
+        }
+    };
+
+    // The accepted key, then the same person pressing more keys: the first answer stands.
+    let (call, leg) = dial_and_answer(&srv, org, &jwt, "it").await;
+    post_event(&srv, call, &leg, "dtmf", Some('1')).await;
+    let first = evidence(call).await;
+    assert_eq!(
+        (first.0.as_str(), first.1.as_deref()),
+        ("granted", Some("dtmf"))
+    );
+    assert!(first.2.is_some(), "the carrier's own time for the keypress");
+    assert!(
+        first.3.is_some_and(|ms| (0..250).contains(&ms)),
+        "{first:?}"
+    );
+    assert!(first.4.is_some_and(|ms| ms >= 0));
+    post_event(&srv, call, &leg, "dtmf", Some('2')).await;
+    post_event(&srv, call, &leg, "gather_timed_out", None).await;
+    assert_eq!(evidence(call).await, first, "settled once");
+    end_quietly(&srv, call).await;
+
+    // Any other key is a no, and it is a no with the same evidence.
+    let (call, leg) = dial_and_answer(&srv, org, &jwt, "it").await;
+    post_event(&srv, call, &leg, "dtmf", Some('7')).await;
+    let other = evidence(call).await;
+    assert_eq!(
+        (other.0.as_str(), other.1.as_deref()),
+        ("denied", Some("dtmf"))
+    );
+    assert!(other.2.is_some());
+    end_quietly(&srv, call).await;
+
+    // Nobody pressed anything: settled the moment the carrier says so, not a minute later by
+    // our own sweep — and the conversation goes on, uncaptured but translated.
+    let (call, leg) = dial_and_answer(&srv, org, &jwt, "it").await;
+    post_event(&srv, call, &leg, "gather_timed_out", None).await;
+    let none = evidence(call).await;
+    assert_eq!(
+        (none.0.as_str(), none.1.as_deref()),
+        ("timeout", Some("timeout"))
+    );
+    assert!(none.2.is_none(), "no key, so no time for one");
+    assert_eq!(
+        call_field(&srv, call, "transcription_reason")
+            .await
+            .as_deref(),
+        Some("consent_timeout")
+    );
+    assert!(
+        srv.provider
+            .as_ref()
+            .unwrap()
+            .commands()
+            .iter()
+            .any(|c| matches!(c, MockCommand::StartMedia(l, _) if *l == leg)),
+        "they are still on the line and still paying for the translation"
+    );
+}
+
+/// Free the caller's concurrency slot without exercising anything.
+async fn end_quietly(srv: &Server, call: Uuid) {
+    sqlx::query("UPDATE voip_calls SET status = 'completed', ended_at = now() WHERE id = $1")
+        .bind(call)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn pressing_a_key_stops_the_announcement_before_anything_else_happens() {
     // 2026-12-21 retest: "I pressed 1 and the message kept going". The recipient's answer
     // must cut the prompt short, and it must be on the record how consent was given.
