@@ -895,7 +895,11 @@ pub async fn dial(
     // `session::PhonePeer::session_id` — the browser caller joins this same room by the
     // ordinary path and files its transcript under the room's id, so a call session with
     // an id of its own would split the conversation in half.
-    let room = format!("ph-{}", Uuid::new_v4().simple());
+    let room = format!(
+        "{}{}",
+        crate::voip::session::PHONE_ROOM_PREFIX,
+        Uuid::new_v4().simple()
+    );
     let peer = session::create_phone_peer(rooms, &room, &opts.engine_id, &opts.target_language)
         // A brand-new room name cannot be full; `Err` here means the room map is exhausted,
         // which is a capacity condition and reads as one.

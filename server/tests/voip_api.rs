@@ -3905,6 +3905,97 @@ async fn a_call_nobody_asked_to_analyse_is_left_alone() {
     assert_eq!(body["ai_analysis_requested"], serde_json::json!(false));
 }
 
+// ---- the operator's side of the call --------------------------------------
+
+/// Join a room as a browser does and return the first thing the server says, with the socket.
+async fn join_ws(
+    srv: &Server,
+    room: &str,
+    jwt: Option<&str>,
+) -> (
+    Value,
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+) {
+    use futures::StreamExt;
+    let token = jwt.map(|t| format!("&token={t}")).unwrap_or_default();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{}/ws?room={room}&lang=es&id=op-1&engine=standard{token}",
+        srv.addr
+    ))
+    .await
+    .expect("connect");
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), ws.next()).await {
+            Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t)))) => {
+                return (serde_json::from_str(t.as_str()).unwrap(), ws)
+            }
+            Ok(Some(Ok(_))) => continue,
+            other => panic!("no frame: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_the_calling_organisation_enters_a_phone_room_and_the_call_is_what_pays() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await; // personal balance: zero
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing(&srv, org, &jwt, 5).await;
+    let placed: Value = client()
+        .post(dial_url(&srv, org))
+        .bearer_auth(&jwt)
+        .json(
+            &json!({"destination": "+393201234567", "source_language": "es",
+                      "target_language": "it"}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let room = placed["room"].as_str().unwrap().to_string();
+    let call = Uuid::parse_str(placed["call_id"].as_str().unwrap()).unwrap();
+
+    // Knowing the room's name is not enough, signed in or not.
+    let (stranger, stranger_jwt) = user(&srv).await;
+    make_org(&srv, stranger, "owner").await;
+    for who in [None, Some(stranger_jwt.as_str())] {
+        let (first, _ws) = join_ws(&srv, &room, who).await;
+        assert_eq!(first["code"], "not_a_member", "{first}");
+    }
+
+    // The operator gets in with an empty personal wallet: the organisation is paying.
+    let (first, ws) = join_ws(&srv, &room, Some(&jwt)).await;
+    assert_eq!(first["type"], "room_joined", "{first}");
+    assert_eq!(
+        first["peers"].as_array().unwrap().len(),
+        1,
+        "the telephone: {first}"
+    );
+    let personal: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM usage_sessions WHERE user_id = $1")
+            .bind(owner)
+            .fetch_one(&srv.pool)
+            .await
+            .unwrap();
+    assert_eq!(personal, 0, "no personal meter is opened for a phone call");
+    drop(ws);
+
+    // Over is over: a finished call's room is not reopened by whoever still has its name.
+    sqlx::query("UPDATE voip_calls SET status = 'completed', ended_at = now() WHERE id = $1")
+        .bind(call)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    let (first, _ws) = join_ws(&srv, &room, Some(&jwt)).await;
+    assert_eq!(first["code"], "call_ended", "{first}");
+
+    // A room that merely looks like one is an ordinary room.
+    let (first, _ws) = join_ws(&srv, &format!("ph-{}", Uuid::new_v4().simple()), None).await;
+    assert_eq!(first["type"], "room_joined", "{first}");
+}
+
 // ---- the carrier's own price ----------------------------------------------
 
 #[tokio::test]

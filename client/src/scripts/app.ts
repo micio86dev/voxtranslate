@@ -1964,8 +1964,8 @@ async function populateDevices(): Promise<void> {
   const mics = devices.filter((d) => d.kind === 'audioinput');
   const curCam = localStream?.getVideoTracks()[0]?.getSettings().deviceId || '';
   const curMic = localStream?.getAudioTracks()[0]?.getSettings().deviceId || '';
-  fillDeviceSelect(camSelect, cams, curCam, 'Camera');
-  fillDeviceSelect(micSelect, mics, curMic, 'Mic');
+  fillDeviceSelect(camSelect, cams, curCam, t('camera'));
+  fillDeviceSelect(micSelect, mics, curMic, t('microphone'));
 }
 
 function fillDeviceSelect(sel: HTMLSelectElement, devices: MediaDeviceInfo[], current: string, fallback: string): void {
@@ -2782,6 +2782,13 @@ function openSocket(): void {
   };
 }
 
+/** Why a phone call's room may turn a browser away, in words that already exist everywhere. */
+const PHONE_ROOM_REFUSALS: Record<string, string> = {
+  not_a_member: 'webinarMembersOnly',
+  call_ended: 'phoneReasonUnmapped',
+  phone_room_unavailable: 'phoneReasonStorageError',
+};
+
 async function handleServer(msg: any): Promise<void> {
   switch (msg.type) {
     case 'room_joined':
@@ -2914,7 +2921,7 @@ async function handleServer(msg: any): Promise<void> {
       peerHandRaised.set(msg.peer_id, msg.raised);
       setHandIndicator(msg.peer_id, msg.raised);
       if (msg.raised && msg.peer_id !== myId) {
-        const pname = peerNames.get(msg.peer_id)?.name || 'Someone';
+        const pname = peerNames.get(msg.peer_id)?.name || t('namePlaceholder');
         showNotif(`✋ ${pname} ${t('handRaisedNotif')}`);
         playHandRaiseSound();
       }
@@ -3139,6 +3146,11 @@ async function handleServer(msg: any): Promise<void> {
         // (blocking) consent modal so the user can't proceed without confirming.
         leaveCall();
         ensureConsent();
+      } else if (msg.code && msg.code in PHONE_ROOM_REFUSALS) {
+        // The server has closed the door on a phone call's room. Leaving is what stops the
+        // reconnect loop: without it the socket would knock again every two seconds, for ever.
+        leaveCall();
+        homeStatusMsg(t(PHONE_ROOM_REFUSALS[msg.code]), true);
       } else if (msg.code === 'detect_failed') {
         // Auto-detect probe failed; the server fell back to English (spec 0012).
         toast(t('langDetectFailed'));
@@ -4710,7 +4722,7 @@ function participantSource(peerId: string, stream: MediaStream | null): Particip
   const isSelf = peerId === myId;
   return {
     peerId,
-    name: isSelf ? session?.name || t('namePlaceholder') : peerNames.get(peerId)?.name || 'Guest',
+    name: isSelf ? session?.name || t('namePlaceholder') : peerNames.get(peerId)?.name || t('namePlaceholder'),
     stream,
     videoOff: isSelf ? !camOn && !isSharingScreen : !!peerCamOff.get(peerId),
   };
@@ -5096,7 +5108,7 @@ function leaveCall(): void {
     playCallLeaveSound();
     // Track call ended with duration and participants
     const duration = Math.floor((Date.now() - callStartedAt) / 1000);
-    const participantCount = videoGrid.querySelectorAll('.cell').length;
+    const participantCount = videoGrid.querySelectorAll('.video-cell').length;
     track('call_ended', { 
       duration_seconds: duration,
       participants: participantCount
@@ -6470,8 +6482,8 @@ async function wpPopulateDevices(): Promise<void> {
   const mics = devices.filter((d) => d.kind === 'audioinput');
   const curCam = wpStream?.getVideoTracks()[0]?.getSettings().deviceId || '';
   const curMic = wpStream?.getAudioTracks()[0]?.getSettings().deviceId || '';
-  fillDeviceSelect(wpCamSelect, cams, curCam, 'Camera');
-  fillDeviceSelect(wpMicSelect, mics, curMic, 'Mic');
+  fillDeviceSelect(wpCamSelect, cams, curCam, t('camera'));
+  fillDeviceSelect(wpMicSelect, mics, curMic, t('microphone'));
 }
 
 /** Release the pre-live preview stream (on cancel or once handed to the publisher). */
@@ -7790,7 +7802,7 @@ function openWebinarDetailModal(w: WebinarView): void {
 
   // Reminder lead
   if (info.reminder_minutes_before != null) {
-    wdmReminder.textContent = `${info.reminder_minutes_before} min`;
+    wdmReminder.textContent = `${info.reminder_minutes_before} ${t('minShort')}`;
     show(wdmReminderRow, true);
   } else {
     show(wdmReminderRow, false);
@@ -8441,6 +8453,9 @@ function connectCalendar(): void {
   }
 }
 
+// A link to an organisation's phone call is for the member who placed it. A guest can never
+// enter that room (the server refuses), so offering guest access here was a dead end.
+if (pendingPhoneAttach) $('guest-btn').classList.add('hidden');
 $('guest-btn').addEventListener('click', () => enterHome());
 // Guest's route back to the login screen (spec 0037).
 $('guest-signin-btn').addEventListener('click', () => showLogin());

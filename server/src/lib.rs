@@ -1557,6 +1557,25 @@ pub(crate) async fn authorize(
     }
 }
 
+/// Tell a socket it may not join, with a code its client can translate, and close it.
+async fn refuse_join(
+    mut ws_tx: futures::stream::SplitSink<WebSocket, Message>,
+    message: &str,
+    code: &str,
+) {
+    let _ = ws_tx
+        .send(Message::Text(
+            ServerMessage::Error {
+                message: message.to_string(),
+                code: Some(code.to_string()),
+            }
+            .to_json()
+            .into(),
+        ))
+        .await;
+    let _ = ws_tx.close().await;
+}
+
 /// Spawn the usage meter for a just-started speaking session, returning its
 /// cancel handle. Returns `None` when no metering applies (guest with no cap).
 #[allow(clippy::too_many_arguments)] // cohesive per-session metering context
@@ -1698,7 +1717,7 @@ fn spawn_listener_meter(
 
 /// A peer's WebSocket: receives audio (binary) + control/signaling/chat (text),
 /// and is sent room lifecycle, relayed signaling, subtitles, chat, and peer state.
-async fn handle_peer(socket: WebSocket, params: WsParams, state: AppState, client_ip: String) {
+async fn handle_peer(socket: WebSocket, params: WsParams, mut state: AppState, client_ip: String) {
     let WsParams {
         room,
         lang,
@@ -1766,8 +1785,25 @@ async fn handle_peer(socket: WebSocket, params: WsParams, state: AppState, clien
         tracing::info!(%room, %org_id, "room is org-sponsored — the org pays for every participant");
     }
 
+    // Or is it a telephone call? The call itself is what pays: its per-minute price, held and
+    // settled on the organisation, already covers the translation in both directions. Without
+    // this the operator was ALSO metered on their personal balance for talking on it.
+    let phone = match state.pool.as_ref() {
+        Some(pool) => match crate::voip::session::phone_room(pool, &room).await {
+            Ok(p) => p,
+            Err(e) => {
+                // Fail closed: this decides who may listen to a customer's phone call.
+                tracing::error!("phone room lookup failed: {e}");
+                refuse_join(ws_tx, "service unavailable", "phone_room_unavailable").await;
+                return;
+            }
+        },
+        None => None,
+    };
+    let covered = sponsor_org.is_some() || phone.is_some();
+
     // Auth / billing gate: resolve the (optional) billed user before joining.
-    let authed = match authorize(&state, token.as_deref(), sponsor_org.is_some()).await {
+    let authed = match authorize(&state, token.as_deref(), covered).await {
         Ok(u) => u,
         Err(err) => {
             let _ = ws_tx.send(Message::Text(err.to_json().into())).await;
@@ -1780,6 +1816,30 @@ async fn handle_peer(socket: WebSocket, params: WsParams, state: AppState, clien
     // Cloned-voice id (spec 0108), propagated to peers so an Enhanced listener speaks this
     // peer's translated audio in their own voice. `None` for guests / users without a clone.
     let cartesia_voice_id = authed.and_then(|a| a.cartesia_voice_id);
+
+    if let Some(p) = phone.as_ref() {
+        let is_member = match (billed_user, state.pool.as_ref()) {
+            (Some(uid), Some(pool)) => crate::voip::session::is_org_member(pool, p.org_id, uid)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::error!("phone room membership lookup failed: {e}");
+                    false
+                }),
+            _ => false,
+        };
+        let video = state.config.voip.as_ref().is_some_and(|v| v.video_enabled);
+        if let Some(code) = crate::voip::session::refuse_phone_room(p, is_member, video) {
+            tracing::info!(call_id = %p.call_id, code, "refused entry to a phone room");
+            refuse_join(ws_tx, "this phone call cannot be joined", code).await;
+            return;
+        }
+        // The tier the call was priced on, whatever the browser asked for.
+        active_engine = state.engines.resolve(Some(&p.engine_id));
+        // What is said in this room is kept on the same terms as what is said on the phone:
+        // from the moment the recipient agreed, and not at all if they did not. The browser
+        // side of the conversation used to be stored regardless.
+        state.transcripts = state.transcripts.map(|t| t.for_call(p.call_id));
+    }
 
     // Guests always use the default (Standard) engine: Premium/Pro are paid per target
     // language and a guest has no billing account to charge. Pin it server-side so a
@@ -1989,7 +2049,10 @@ async fn handle_peer(socket: WebSocket, params: WsParams, state: AppState, clien
     let send_task = tokio::spawn(pump_to_ws(out_rx, ws_tx));
 
     // One usage session per call for billed users (cost accrues while speaking).
-    let usage_session_id = match (billed_user, state.billing.as_ref()) {
+    let usage_session_id = match (
+        billed_user.filter(|_| phone.is_none()),
+        state.billing.as_ref(),
+    ) {
         (Some(uid), Some(svc)) => match svc
             .create_session(uid, &room, active_engine.metadata().id.as_str())
             .await
@@ -2048,11 +2111,8 @@ async fn handle_peer(socket: WebSocket, params: WsParams, state: AppState, clien
     };
 
     // Guest speaking-time cap (cumulative across bursts), if configured.
-    let guest_cap_secs = crate::usage::guest_cap_secs(
-        state.guest_max_minutes(),
-        billed_user.is_none(),
-        sponsor_org.is_some(),
-    );
+    let guest_cap_secs =
+        crate::usage::guest_cap_secs(state.guest_max_minutes(), billed_user.is_none(), covered);
     // Cumulative per-IP counter (H1): shared across this IP's connections within the
     // rolling window, so reconnecting no longer resets the guest cap.
     let guest_spent = guest_cap_secs.map(|_| state.guest_usage.counter(&client_ip));

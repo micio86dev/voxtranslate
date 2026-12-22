@@ -564,7 +564,10 @@ pub async fn admit(
     // does not get a free translated call because the caller dialled in rather than out.
     let entitled = crate::business::credits::org_subscription_active(pool, number.org_id)
         .await
-        .unwrap_or(false);
+        .unwrap_or_else(|e| {
+            tracing::error!("inbound entitlement lookup failed: {e}");
+            false
+        });
     if !entitled {
         return Err(Refusal::NotEntitled);
     }
@@ -614,13 +617,20 @@ pub async fn admit(
         ring.stranger_language.as_deref(),
     )
     .await
-    .unwrap_or((None, None, "en".into()));
+    .unwrap_or_else(|e| {
+        tracing::error!("inbound caller lookup failed, answering in English: {e}");
+        (None, None, "en".into())
+    });
 
     // The room exists before the call row and its session id becomes the call's — exactly
     // as an outbound call does it, and for the same reason: the human joins this same room
     // by the ordinary path, and a session id of its own would split the conversation.
     let engine_id = state.engines.default().metadata().id.clone();
-    let room = format!("ph-{}", Uuid::new_v4().simple());
+    let room = format!(
+        "{}{}",
+        crate::voip::session::PHONE_ROOM_PREFIX,
+        Uuid::new_v4().simple()
+    );
     let peer = session::create_phone_peer(&state.rooms, &room, &engine_id, &language)
         .map_err(|_| Refusal::NotEntitled)?;
     let session_id = peer.session_id;
