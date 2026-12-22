@@ -121,16 +121,22 @@ pub async fn search(
     let priced: Vec<_> = offers
         .iter()
         .map(|o| {
+            let misconfigured = |_| refuse(StatusCode::SERVICE_UNAVAILABLE, "voip_misconfigured");
+            let monthly = policy
+                .customer_price(o.monthly_cost)
+                .map_err(misconfigured)?;
+            let setup = policy.customer_price(o.setup_cost).map_err(misconfigured)?;
             Ok(json!({
                 "e164": o.e164,
                 "country": o.country,
                 "kind": o.kind.as_str(),
-                "monthly": policy.customer_price(o.monthly_cost)
-                    .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "voip_misconfigured"))?
-                    .to_string(),
-                "setup": policy.customer_price(o.setup_cost)
-                    .map_err(|_| refuse(StatusCode::SERVICE_UNAVAILABLE, "voip_misconfigured"))?
-                    .to_string(),
+                "monthly": monthly.to_string(),
+                "setup": setup.to_string(),
+                // What is charged the moment the number is bought: the first month plus the
+                // set-up fee. Added HERE, in decimal, so the figure on the confirm step is the
+                // figure on the invoice — a sum done on a float in the browser is how they
+                // come apart by a cent.
+                "total_due_now": (monthly + setup).to_string(),
                 "currency": o.currency,
                 "regulatory_requirement": o.regulatory_requirement,
             }))

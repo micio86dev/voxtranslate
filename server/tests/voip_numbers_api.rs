@@ -197,6 +197,10 @@ async fn the_organisations_own_numbers_are_listed_in_full() {
     let body: Value = r.json().await.unwrap();
     // Masking is about the RECIPIENT's number, never the org's own.
     assert_eq!(body["numbers"][0]["e164"], e164);
+    // The key is always there. It is null while the org presents from a number of its own
+    // (here the mock has no shared line either); when the org owns none and the deployment
+    // has a line, the page says so instead of listing nothing.
+    assert!(body.get("default_line").is_some(), "{body}");
 }
 
 #[tokio::test]

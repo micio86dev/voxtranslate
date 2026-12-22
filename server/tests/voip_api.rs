@@ -5124,6 +5124,13 @@ async fn searching_for_a_number_shows_what_the_customer_would_pay() {
         "{body}"
     );
 
+    // What is charged at purchase is shown as one figure, summed in decimal on the server.
+    assert_eq!(
+        money(&offers[0]["total_due_now"]),
+        Decimal::from_str_exact("2.82").unwrap(),
+        "first month plus set-up: {body}"
+    );
+
     let raw = body.to_string();
     assert!(
         !raw.contains("1.35") && !raw.contains("provider_cost"),
@@ -5929,7 +5936,7 @@ async fn a_call_nobody_answers_becomes_a_missed_call_rather_than_ringing_for_eve
         &srv.state,
         &srv.pool,
         srv.provider.as_ref().expect("mock").as_ref(),
-        50,
+        10_000,
     )
     .await
     .unwrap();
@@ -6053,7 +6060,7 @@ async fn the_sweep_does_not_close_a_call_somebody_has_just_answered() {
         &srv.state,
         &srv.pool,
         srv.provider.as_ref().expect("mock").as_ref(),
-        50,
+        10_000,
     )
     .await
     .unwrap();
@@ -6094,7 +6101,7 @@ async fn a_call_nobody_picks_up_and_that_is_not_taken_as_a_message_is_never_answ
         &srv.state,
         &srv.pool,
         srv.provider.as_ref().expect("mock").as_ref(),
-        50,
+        10_000,
     )
     .await
     .unwrap();
@@ -6160,7 +6167,7 @@ async fn after_hours_the_closed_action_decides_not_the_no_answer_routing() {
         &srv.state,
         &srv.pool,
         srv.provider.as_ref().expect("mock").as_ref(),
-        50,
+        10_000,
     )
     .await
     .unwrap();
@@ -6343,7 +6350,7 @@ async fn voicemail_obeys_the_orgs_recording_policy() {
         &srv.state,
         &srv.pool,
         srv.provider.as_ref().expect("mock").as_ref(),
-        50,
+        10_000,
     )
     .await
     .unwrap();
@@ -6449,7 +6456,7 @@ async fn an_unanswered_call_takes_a_message_and_then_closes_it() {
             &srv.state,
             &srv.pool,
             srv.provider.as_ref().expect("mock").as_ref(),
-            50,
+            10_000,
         )
         .await
         .unwrap()

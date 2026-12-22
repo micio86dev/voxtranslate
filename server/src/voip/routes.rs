@@ -1508,7 +1508,36 @@ pub async fn numbers(
     .await
     .map_err(db_err)?;
 
-    Ok(Json(json!({ "numbers": rows })).into_response())
+    // The line a call is actually presented from when the org has no usable number of its
+    // own. Said here, on the page that lists numbers, so "you own nothing" and "your calls
+    // show +34…" can no longer sit on two screens as a contradiction. An admin sees the
+    // number itself; a member only that a shared line exists.
+    let is_admin = matches!(
+        require_role(pool, org_id, user.user_id, MEMBER)
+            .await?
+            .as_str(),
+        "admin" | "owner"
+    );
+    let usable_own = caller_id_options(pool, org_id, None)
+        .await
+        .map_err(db_err)?;
+    let default_line = if usable_own.is_empty() {
+        provider(&state)
+            .ok()
+            .and_then(|p| p.metadata().default_caller_id.clone())
+            .and_then(|n| crate::telephony::E164::parse(n.trim()).ok())
+            .map(|n| {
+                json!({
+                    "provided_by": "voxtranslate",
+                    "e164": if is_admin { Some(n.as_str().to_string()) } else { None },
+                    "masked": n.masked(),
+                })
+            })
+    } else {
+        None
+    };
+
+    Ok(Json(json!({ "numbers": rows, "default_line": default_line })).into_response())
 }
 
 /// `POST …/voip/calls/{id}/answer` — I am taking this call (spec 0116 R3).
