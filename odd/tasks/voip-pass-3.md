@@ -31,7 +31,7 @@ then 0.25.0 / 1.72.0 for T10-T12. Runner: `cargo test`, vitest, `astro check`, P
 - [x] T9 (S6) analytics: one activity set, localized labels, test calls (migration 081)
 - [x] T10 (S9) numbers: limits and documents before buying, type kept, release by number, no dead `ordering` (migration 082)
 - [x] T11 (S9) inbound without forward (migration 084); the deployment flag stays off
-- [ ] T12 (S10) profit report, version stamp
+- [x] T12 (S10) profit report (pinned by a test), version stamp
 
 All units run inline: they share `voip/webhook.rs`, `voip/routes.rs` and the dashboard locale files.
 
