@@ -1,0 +1,43 @@
+# VoIP pass 3
+
+Objective: fix the failures found by the recorded Premium test of 22 Dec 2026 (31 s, es -> it, consent by keypad).
+Delivery: one `feature/*` branch per unit, dashboard first, merged to `develop`; dashboard 0.24.0 / server 1.71.0 for T1-T9,
+then 0.25.0 / 1.72.0 for T10-T12. Runner: `cargo test`, vitest, `astro check`, Playwright.
+
+## Specs
+
+- S1 "Transcript captures spoken date amount goodbye, detail and page agree."
+- S2 "Summary sentiment terminal."
+- S3 "Recording ON produces playable recording or flag blocked pre call with reason."
+- S4 "Provider cost reconciles Telnyx CDR."
+- S5 "Diagnostics dialer detail billing math identical." Minimum 20 percent gross destination margin per prefix.
+- S6 "No Enhanced copy, no raw i18n, analytics agree."
+- S7 "Operator mic preflight and live controls."
+- S8 "DTMF stops disclosure immediately with logged latency."
+- S9 "Numbers inbound autonomy green or exact blocker." Inbound without forward (user decision, 22 Dec).
+- S10 "Profit report both tiers all costs."
+- Constraint: no calls and no number purchases during development.
+
+## Tasks
+
+- [x] T1 (S1) transcript for a phone alone in the room; status decided from stored speech
+- [ ] T2 (S2) AI analysis always reaches a terminal state, per half
+- [ ] T3 (S3) recording availability before the call, recovery after it
+- [ ] T4 (S4) provider cost from Telnyx detail records, learned rates
+- [ ] T5 (S5) one price breakdown everywhere, margin guardrail
+- [ ] T6 (S6) remove Enhanced from phone surfaces
+- [ ] T7 (S7) operator audio in the dashboard
+- [ ] T8 (S8) consent evidence
+- [ ] T9 (S6) analytics
+- [ ] T10 (S9) numbers
+- [ ] T11 (S9) inbound without forward
+- [ ] T12 (S10) profit report, version stamp
+
+All units run inline: they share `voip/webhook.rs`, `voip/routes.rs` and the dashboard locale files.
+
+## Log
+
+- L1 User request, 22 Dec 2026: "Analyze and fix remaining VoxTranslate VoIP production failures in one pass", 12 failures and
+  the acceptance list quoted in Specs. Plan approved the same day.
+- T1 root cause: engines open one session per language of the other peers; with no operator browser `targets=[]` and the audio
+  was dropped. Pinned by `a_lone_phone_is_transcribed_for_the_operator_who_has_not_joined`: 0 rows without the fix, 1 with it.

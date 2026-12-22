@@ -135,6 +135,7 @@ mod tests {
             speaker_user_id: None,
             glossary: None,
             segmentation: None,
+            standing_target: None,
         };
         let deps = SessionDeps {
             rooms: std::sync::Arc::new(crate::rooms::RoomManager::new()),

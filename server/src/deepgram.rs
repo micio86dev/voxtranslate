@@ -39,6 +39,14 @@ pub struct SpeakerCtx {
     /// Per-session override of how speech is cut into segments; `None` keeps the
     /// engine's configured defaults. See [`Segmentation`].
     pub segmentation: Option<Segmentation>,
+    /// A language this speaker is always translated into, whoever is in the room.
+    ///
+    /// Targets normally come from the other peers present, which is right for a meeting and
+    /// wrong for a telephone: with no operator browser in the room the set was empty, no
+    /// upstream session opened, and every word the recipient said was thrown away — while
+    /// the customer had asked, and the recipient consented, to have it transcribed. The
+    /// phone leg sets the operator's language here. `None` everywhere else.
+    pub standing_target: Option<String>,
 }
 
 /// How aggressively one session cuts speech into segments.

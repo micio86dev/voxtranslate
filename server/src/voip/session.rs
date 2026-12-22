@@ -62,6 +62,9 @@ pub struct PendingLeg {
     /// What the telephone SPEAKS — the recipient's language. The engine translates out of
     /// this into the room's other languages, which is the caller's.
     pub phone_language: String,
+    /// What the operator speaks, when the call knows it. `None` for an inbound call nobody
+    /// has answered: both language columns hold the CALLER's language there.
+    pub operator_language: Option<String>,
     /// The phone peer's room channel. Everything the room sends this peer arrives here;
     /// [`media::pump`] keeps the one message a telephone can render.
     pub from_room: Receiver<String>,
@@ -235,6 +238,7 @@ impl LiveCalls {
         user_id: Option<Uuid>,
         engine_id: &str,
         phone_language: &str,
+        operator_language: Option<&str>,
     ) {
         self.park(PendingLeg {
             call_id,
@@ -246,6 +250,7 @@ impl LiveCalls {
             conn: peer.conn,
             engine_id: engine_id.to_string(),
             phone_language: phone_language.to_string(),
+            operator_language: operator_language.map(str::to_string),
             from_room: peer.from_room,
         });
     }
@@ -499,6 +504,9 @@ where
         // should land fast, and a clipped sentence is a caption problem rather than a beat
         // of silence.
         segmentation: None,
+        // The operator's language, whether or not their browser is in the room: without it
+        // a call nobody has joined yet translates and transcribes nothing at all.
+        standing_target: leg.operator_language.clone(),
     };
 
     // **The transcript service is withheld unless this call may keep words.**
@@ -1142,6 +1150,7 @@ mod tests {
             conn: Uuid::new_v4(),
             engine_id: "standard".into(),
             phone_language: "zh".into(),
+            operator_language: None,
             from_room: rx,
         });
     }
@@ -1296,11 +1305,13 @@ mod tests {
             Some(Uuid::new_v4()),
             "standard",
             "zh",
+            Some("it"),
         );
 
         let parked = live.take(call_id).expect("parked under its call id");
         assert_eq!(parked.session_id, session_id);
         assert_eq!(parked.phone_language, "zh");
+        assert_eq!(parked.operator_language.as_deref(), Some("it"));
         assert!(
             parked.user_id.is_some(),
             "the CALLER is recorded on the leg even though the phone peer has no account"
@@ -1379,6 +1390,7 @@ mod tests {
             speaker_user_id: None,
             glossary: None,
             segmentation: None,
+            standing_target: None,
         };
         let build_deps = move || SessionDeps {
             rooms: rooms.clone(),
@@ -1565,6 +1577,7 @@ mod tests {
             conn: Uuid::new_v4(),
             engine_id: "standard".into(),
             phone_language: "zh".into(),
+            operator_language: None,
             from_room: rx,
         };
 

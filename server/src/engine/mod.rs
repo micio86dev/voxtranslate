@@ -183,6 +183,24 @@ pub enum SessionOutcome {
     Failed,
 }
 
+/// The room's languages plus the speaker's standing target ([`SpeakerCtx::standing_target`]),
+/// without repeating it. Used at start, on EVERY reconcile tick and when a transcript line is
+/// stored: added in only one of those places it would be dropped a second later, or the line
+/// saved without its translation.
+///
+/// [`SpeakerCtx::standing_target`]: crate::deepgram::SpeakerCtx::standing_target
+pub(crate) fn with_standing_target(mut langs: Vec<String>, standing: Option<&str>) -> Vec<String> {
+    if let Some(s) = standing
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "auto")
+    {
+        if !langs.iter().any(|l| l == s) {
+            langs.push(s.to_string());
+        }
+    }
+    langs
+}
+
 /// Pure reconcile decision shared by the live speech-to-speech engines: given the
 /// languages a speaker currently has a session for (`active`) and the languages the
 /// room now wants (`want`, already speaker- and `auto`-filtered), return which to

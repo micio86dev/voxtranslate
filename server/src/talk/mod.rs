@@ -649,6 +649,7 @@ async fn handle_talk_session(socket: WebSocket, params: TalkParams, state: AppSt
                                     speaker_user_id: Some(authed.user_id),
                                     glossary: None,
                                     segmentation: Some(TALK_SEGMENTATION),
+                                    standing_target: None,
                                 };
                                 let deps = SessionDeps {
                                     rooms: state.rooms.clone(),
