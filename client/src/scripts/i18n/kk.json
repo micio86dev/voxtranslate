@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "Қоңырау шалған адамның идентификаторы",
   "phoneCallerIdPlaceholder": "Ұйымның әдепкі мәні",
   "phonePricePerMinute": "{price} минутына",
+  "phoneStartedMinute": "Оның ішінде {price} әр басталған минут үшін; қалғаны секундпен.",
   "phoneCallButton": "Қоңырау шалу",
   "phoneDialingButton": "Қоңырау шалып жатыр…",
   "phoneMicRequired": "Бұл қоңырау үшін микрофонға рұқсат беріңіз.",

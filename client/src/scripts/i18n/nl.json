@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "Bel-ID",
   "phoneCallerIdPlaceholder": "Standaard van organisatie",
   "phonePricePerMinute": "{price} per minuut",
+  "phoneStartedMinute": "Waarvan {price} per begonnen minuut; de rest per seconde.",
   "phoneCallButton": "Bel",
   "phoneDialingButton": "Bezig met bellen…",
   "phoneMicRequired": "Sta microfoon toegang toe om dit gesprek te starten.",

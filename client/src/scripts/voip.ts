@@ -76,6 +76,8 @@ export interface VoipQuote {
   destination: string;
   country: string;
   price_per_minute: string;
+  /** The part of it charged for every minute started; the rest is by the second. */
+  per_started_minute?: string | null;
   currency: string;
   reserve_credits: number;
   estimated_minutes: number;

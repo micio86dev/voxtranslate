@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "ID na mai kiran",
   "phoneCallerIdPlaceholder": "Matsayin ƙungiya na asali",
   "phonePricePerMinute": "{price} a kowane minti",
+  "phoneStartedMinute": "Daga ciki {price} ga kowane minti da aka fara; sauran bisa daƙiƙa.",
   "phoneCallButton": "Kira",
   "phoneDialingButton": "Kira…",
   "phoneMicRequired": "Bada izinin amfani da makirufo don yin wannan kiran.",

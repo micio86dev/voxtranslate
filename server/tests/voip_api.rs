@@ -2203,6 +2203,13 @@ async fn the_quote_breakdown_adds_up_to_the_per_minute_price() {
     assert!(dec(&b["translation"]) > rust_decimal::Decimal::ZERO);
     assert!(dec(&b["destination"]) > rust_decimal::Decimal::ZERO);
     assert!(q["caller_id_options"].is_array(), "{q}");
+    // The network part is charged per started minute, and the dialer says how much that is.
+    let network = dec(&q["per_started_minute"]);
+    assert!(
+        network >= dec(&b["destination"]) + dec(&b["stale_margin"]),
+        "{q}"
+    );
+    assert!(network < dec(&q["price_per_minute"]), "{q}");
 }
 
 #[tokio::test]
@@ -2312,6 +2319,9 @@ async fn the_dialer_the_check_and_the_finished_call_tell_one_story_about_the_pri
         dec(&quoted["price_per_minute"]),
         dec(&detail["quoted_price_per_min"])
     );
+    let network = dec(&quoted["per_started_minute"]);
+    assert_eq!(network, dec(&checked["quote"]["per_started_minute"]));
+    assert_eq!(network, dec(&detail["quoted_per_started_minute"]));
     assert_eq!(
         quoted["reserve_credits"],
         checked["quote"]["reserve_credits"]
@@ -6323,25 +6333,25 @@ async fn searching_for_a_number_shows_what_the_customer_would_pay() {
     let offers = body["offers"].as_array().expect("offers");
     assert_eq!(offers.len(), 3, "{body}");
 
-    // The mock sells at 1.35/month and 1.00 setup; the default markup is 20%.
-    // 1.35 and 1.00 at the mock, 20% markup: the value, not a particular way of
+    // The mock sells at 1.35/month and 1.00 setup; the default markup is 25%, a 20% margin.
+    // 1.35 and 1.00 at the mock, plus 25%: the value, not a particular way of
     // spelling it.
     let money = |v: &Value| Decimal::from_str_exact(v.as_str().unwrap()).unwrap();
     assert_eq!(
         money(&offers[0]["monthly"]),
-        Decimal::from_str_exact("1.62").unwrap(),
+        Decimal::from_str_exact("1.6875").unwrap(),
         "{body}"
     );
     assert_eq!(
         money(&offers[0]["setup"]),
-        Decimal::from_str_exact("1.20").unwrap(),
+        Decimal::from_str_exact("1.25").unwrap(),
         "{body}"
     );
 
     // What is charged at purchase is shown as one figure, summed in decimal on the server.
     assert_eq!(
         money(&offers[0]["total_due_now"]),
-        Decimal::from_str_exact("2.82").unwrap(),
+        Decimal::from_str_exact("2.9375").unwrap(),
         "first month plus set-up: {body}"
     );
 
@@ -6513,8 +6523,8 @@ async fn a_bought_number_remembers_what_it_cost_and_what_we_charged() {
     .unwrap();
 
     assert_eq!(row.0, Some(Decimal::from_str_exact("1.350000").unwrap()));
-    assert_eq!(row.1, Some(Decimal::from_str_exact("0.2000").unwrap()));
-    assert_eq!(row.2, Some(Decimal::from_str_exact("1.620000").unwrap()));
+    assert_eq!(row.1, Some(Decimal::from_str_exact("0.2500").unwrap()));
+    assert_eq!(row.2, Some(Decimal::from_str_exact("1.687500").unwrap()));
     assert!(
         row.3.is_some(),
         "a number with no renewal date never renews"
@@ -8187,4 +8197,47 @@ async fn a_number_with_no_hours_configured_is_always_open() {
     .await
     .unwrap();
     assert!(rang.contains(&owner), "nobody was rung: {rang:?}");
+}
+
+#[tokio::test]
+async fn the_public_phone_prices_are_the_ones_a_call_is_quoted_at() {
+    // The marketing site copies these. Whatever they say, plus the destination, has to be
+    // what the dialer charges, or the site advertises a price nobody pays.
+    let srv = srv!();
+    let body: Value = client()
+        .get(format!("{}/api/engines", base(&srv)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let phone = &body["phone"];
+    let cfg = srv.state.config.voip.as_ref().unwrap();
+    let engine = srv.state.engines.default();
+    let rate = voxtranslate_server::voip::pricing::usd_from_config;
+    let policy = voxtranslate_server::voip::service::margin_policy(cfg).unwrap();
+    let whole = policy
+        .price_per_minute(
+            rate(engine.metadata().cost_per_minute) * Decimal::TWO
+                + rate(cfg.media_streaming_cost_per_minute),
+        )
+        .unwrap();
+    let n = |v: &Value| v.as_f64().expect("a number");
+    let tier = phone["tiers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == engine.metadata().id.as_str())
+        .expect("the default tier works on the phone");
+    let sum = n(&tier["translation_per_minute"]) + n(&phone["line_per_minute"]);
+    let whole: f64 = whole.to_string().parse().unwrap();
+    assert!(
+        (sum - whole).abs() < 0.00001,
+        "{sum} is not {whole}: {phone}"
+    );
+    assert!(phone["recording_per_minute"].is_number());
+    // A tier that runs in the browser cannot serve a telephone, so it has no phone price.
+    assert!(!phone.to_string().contains("cartesia"));
+    assert!(!phone.to_string().contains("cost"));
 }

@@ -32,20 +32,14 @@ pub fn cost_quote(cost: &ProviderCost) -> serde_json::Value {
     })
 }
 
-/// `(what the carrier leg was priced at, everything else)`, per minute.
-fn split_quote(v: Option<&serde_json::Value>) -> Option<(Decimal, Decimal)> {
+/// `(carrier leg, audio transport, everything else)` as priced, per minute.
+fn split_quote(v: Option<&serde_json::Value>) -> Option<(Decimal, Decimal, Decimal)> {
     let part = |k: &str| -> Option<Decimal> { v?.get(k)?.as_str()?.parse().ok() };
-    let others = [
-        "translation",
-        "media_streaming",
-        "recording",
-        "storage",
-        "ancillary",
-    ]
-    .iter()
-    .map(|k| part(k))
-    .sum::<Option<Decimal>>()?;
-    Some((part("telephony")?, others))
+    let others = ["translation", "recording", "storage", "ancillary"]
+        .iter()
+        .map(|k| part(k))
+        .sum::<Option<Decimal>>()?;
+    Some((part("telephony")?, part("media_streaming")?, others))
 }
 
 /// What one reconciled call says about its price.
@@ -61,18 +55,24 @@ pub struct Realised {
 }
 
 /// Pure: `charge` and `carrier` are totals for the call, `quote` is per minute.
+/// `by_started_minute` is how the network part was sold; the audio transport is always
+/// *costed* by the started minute, which is how the carrier bills calls.
 pub fn realise(
     charge: Decimal,
     carrier: Decimal,
     seconds: i32,
     quote: Option<&serde_json::Value>,
+    by_started_minute: bool,
 ) -> Realised {
     let minutes = Decimal::from(seconds.max(0)) / Decimal::from(60);
+    let started = Decimal::from(pricing::started_minutes(seconds.max(0) as u64));
     let split = split_quote(quote);
-    let others = split.map_or(Decimal::ZERO, |(_, o)| o * minutes);
+    let others = split.map_or(Decimal::ZERO, |(_, media, o)| media * started + o * minutes);
     let total_cost = (carrier + others).round_dp(6);
-    let destination_margin = split.and_then(|(leg, others)| {
-        let sum = leg + others;
+    let network = if by_started_minute { started } else { minutes };
+    let destination_margin = split.and_then(|(leg, media, others)| {
+        let leg = leg * network;
+        let sum = leg + media * network + others * minutes;
         if sum <= Decimal::ZERO {
             return None;
         }
@@ -94,6 +94,7 @@ type Row = (
     String,
     Option<String>,
     chrono::DateTime<chrono::Utc>,
+    bool,
     bool,
 );
 
@@ -118,7 +119,8 @@ pub async fn reconcile_costs(
     // Often at first — a call is rated within minutes — then once an hour, then once a day.
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT id, provider_leg_ids, customer_charge_usd, duration_seconds, provider_cost_quote,
-                recipient_e164, caller_e164, ended_at, direction = 'outbound'
+                recipient_e164, caller_e164, ended_at, direction = 'outbound',
+                quoted_per_started_minute IS NOT NULL
            FROM voip_calls
           WHERE status = 'completed' AND actual_provider_cost_usd IS NULL
             -- The second arm is a verdict older servers wrote for want of a way to ask. A
@@ -142,7 +144,7 @@ pub async fn reconcile_costs(
     .await?;
 
     let mut done = 0;
-    for (call_id, legs, charged, seconds, quote, to, from, ended_at, outbound) in rows {
+    for (call_id, legs, charged, seconds, quote, to, from, ended_at, outbound, by_minute) in rows {
         let (mut carrier, mut found, mut rate, mut billed) = (Decimal::ZERO, 0usize, None, 0u64);
         for leg in &legs {
             match provider.fetch_cdr(&LegId::new(leg.clone())).await {
@@ -183,7 +185,13 @@ pub async fn reconcile_costs(
         }
 
         let charge = charged.unwrap_or(Decimal::ZERO);
-        let r = realise(charge, carrier, seconds.unwrap_or(0), quote.as_ref());
+        let r = realise(
+            charge,
+            carrier,
+            seconds.unwrap_or(0),
+            quote.as_ref(),
+            by_minute,
+        );
         sqlx::query(
             "UPDATE voip_calls
                 SET actual_provider_cost_usd = $2, provider_cost_total_usd = $3,
@@ -375,21 +383,26 @@ mod tests {
             "recording": "0", "storage": "0", "ancillary": "0",
         });
         // Billed per second by the carrier.
-        let r = realise(d("0.08"), d("0.0109"), 31, Some(&quote));
+        let r = realise(d("0.08"), d("0.0109"), 31, Some(&quote), false);
         assert_eq!(r.total_cost, d("0.049133"), "carrier + 31 s of translation");
         assert_eq!(r.margin.unwrap().round_dp(3), d("0.386"));
         assert_eq!(r.destination_margin.unwrap().round_dp(2), d("0.48"));
         // Billed by the whole minute, the same call loses money on its carrier leg.
-        let r = realise(d("0.08"), d("0.0211"), 31, Some(&quote));
+        let r = realise(d("0.08"), d("0.0211"), 31, Some(&quote), false);
         assert!(r.destination_margin.unwrap() < d("0.20"));
+        // Sold by the started minute (0.0363 for the minute plus 31 s of 0.1018: 9 credits), it earns
+        // its floor.
+        let r = realise(d("0.09"), d("0.0211"), 31, Some(&quote), true);
+        assert!(r.margin.unwrap() > d("0.20"));
+        assert!(r.destination_margin.unwrap() > d("0.20"));
 
         // Placed before the breakdown was kept: the whole margin is known, the leg's is not.
-        let r = realise(d("0.10"), d("0.09"), 60, None);
+        let r = realise(d("0.10"), d("0.09"), 60, None, false);
         assert_eq!(r.margin, Some(d("0.1")));
         assert_eq!(r.destination_margin, None);
         // Nothing charged is not a margin of anything.
         assert_eq!(
-            realise(Decimal::ZERO, d("0.01"), 5, Some(&quote)).margin,
+            realise(Decimal::ZERO, d("0.01"), 5, Some(&quote), false).margin,
             None
         );
     }

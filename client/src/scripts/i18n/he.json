@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "זיהוי השולח",
   "phoneCallerIdPlaceholder": "ברירת מחדל של הארגון",
   "phonePricePerMinute": "{price} ל‑דקה",
+  "phoneStartedMinute": "מתוכם {price} לכל דקה שהתחילה; השאר לפי שנייה.",
   "phoneCallButton": "התקשר",
   "phoneDialingButton": "מתקשר…",
   "phoneMicRequired": "אפשר גישה למיקרופון כדי לבצע את השיחה.",

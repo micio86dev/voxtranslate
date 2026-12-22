@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "발신자 ID",
   "phoneCallerIdPlaceholder": "조직 기본값",
   "phonePricePerMinute": "{price} /분",
+  "phoneStartedMinute": "이 중 {price}은(는) 시작된 1분마다, 나머지는 초 단위로 청구됩니다.",
   "phoneCallButton": "통화",
   "phoneDialingButton": "통화 중…",
   "phoneMicRequired": "이 통화를 걸려면 마이크 접근을 허용하세요.",

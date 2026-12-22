@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "Kitambulisho cha mwalumzo",
   "phoneCallerIdPlaceholder": "Mawasiliano ya shirika",
   "phonePricePerMinute": "{price} kwa dakika",
+  "phoneStartedMinute": "Kati ya hiyo, {price} kwa kila dakika iliyoanza; iliyobaki kwa sekunde.",
   "phoneCallButton": "Piga simu",
   "phoneDialingButton": "Inapiga simu…",
   "phoneMicRequired": "Ruhusu ufikiaji wa mikrofone ili kuweka simu hii.",

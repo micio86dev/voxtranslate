@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "شناسه تماس",
   "phoneCallerIdPlaceholder": "پیش‌فرض سازمان",
   "phonePricePerMinute": "{price} در دقیقه",
+  "phoneStartedMinute": "از این مبلغ {price} برای هر دقیقهٔ شروع‌شده؛ بقیه بر اساس ثانیه.",
   "phoneCallButton": "تماس",
   "phoneDialingButton": "در حال تماس…",
   "phoneMicRequired": "به دسترسی میکروفن برای برقراری تماس اجازه دهید.",

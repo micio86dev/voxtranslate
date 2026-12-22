@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "कलर आईडी",
   "phoneCallerIdPlaceholder": "संगठनको पूर्वनिर्धारित",
   "phonePricePerMinute": "{price} प्रति मिनेट",
+  "phoneStartedMinute": "यसमध्ये {price} सुरु भएको प्रत्येक मिनेटका लागि; बाँकी सेकेन्डअनुसार।",
   "phoneCallButton": "कल गर्नुहोस्",
   "phoneDialingButton": "कल गर्दै…",
   "phoneMicRequired": "यो कल गर्न माइक्रोफोन पहुँच अनुमति दिनुहोस्।",

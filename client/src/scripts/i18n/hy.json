@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "Զանգողի ID",
   "phoneCallerIdPlaceholder": "Կազմակերպության լռելյայն",
   "phonePricePerMinute": "{price} /րոպե",
+  "phoneStartedMinute": "Որից {price}՝ յուրաքանչյուր սկսված րոպեի համար, մնացածը՝ ըստ վայրկյանի։",
   "phoneCallButton": "Զանգ",
   "phoneDialingButton": "Զանգում…",
   "phoneMicRequired": "Թույլ տվեք միկրոֆոնի հասանելիություն այս զանգը կատարելու համար",

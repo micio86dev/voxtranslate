@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "அழைப்பாளர் ஐடி",
   "phoneCallerIdPlaceholder": "அமைப்பின் இயல்புநிலை",
   "phonePricePerMinute": "{price} / நிமிடம்",
+  "phoneStartedMinute": "இதில் {price} தொடங்கிய ஒவ்வொரு நிமிடத்திற்கும்; மீதி வினாடி கணக்கில்.",
   "phoneCallButton": "அழைக்கவும்",
   "phoneDialingButton": "அழைக்கிறது…",
   "phoneMicRequired": "இந்த அழைப்பை செய்ய மைக்ரோஃபோன் அணுகலை அனுமதிக்கவும்.",

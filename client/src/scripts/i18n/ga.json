@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "Aitheantas glaochta",
   "phoneCallerIdPlaceholder": "Réamhshocrú an eagraíochta",
   "phonePricePerMinute": "{price} gach nóiméad",
+  "phoneStartedMinute": "De sin, {price} in aghaidh gach nóiméid a thosaítear; an chuid eile de réir an tsoicind.",
   "phoneCallButton": "Glaoch",
   "phoneDialingButton": "Ag glaoch…",
   "phoneMicRequired": "Ceadaigh rochtain ar an mic chun glaoch seo a dhéanamh.",

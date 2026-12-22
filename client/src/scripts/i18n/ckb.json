@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "ناسنامەی دەستپێک",
   "phoneCallerIdPlaceholder": "پێشکەوتنی ڕێکخراوەکە",
   "phonePricePerMinute": "{price} بۆ خولەک",
+  "phoneStartedMinute": "لەوە {price} بۆ هەر خولەکێکی دەستپێکراو؛ ئەوەی دەمێنێتەوە بە چرکە.",
   "phoneCallButton": "دەستپێک",
   "phoneDialingButton": "دەستپێک دەکەی…",
   "phoneMicRequired": "بۆ گرتنی ئەم دۆستە، دەستەواژەی میکروفۆنەکە ڕێگە بدە.",

@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "ID người gọi",
   "phoneCallerIdPlaceholder": "Mặc định của tổ chức",
   "phonePricePerMinute": "{price} mỗi phút",
+  "phoneStartedMinute": "Trong đó {price} cho mỗi phút bắt đầu; phần còn lại tính theo giây.",
   "phoneCallButton": "Gọi",
   "phoneDialingButton": "Đang gọi…",
   "phoneMicRequired": "Cho phép truy cập mic để thực hiện cuộc gọi.",

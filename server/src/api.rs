@@ -68,6 +68,12 @@ pub async fn engines(State(state): State<AppState>) -> Response {
                 .map(|c| c.voice_cloning_enabled)
                 .unwrap_or(false),
         },
+        // What a phone call costs before the destination is added. `null` without telephony.
+        "phone": state
+            .config
+            .voip
+            .as_ref()
+            .and_then(|c| crate::voip::service::public_prices(c, &state.engines)),
     }))
     .into_response()
 }

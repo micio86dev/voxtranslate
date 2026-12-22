@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "発信者ID",
   "phoneCallerIdPlaceholder": "組織のデフォルト",
   "phonePricePerMinute": "{price} / 分",
+  "phoneStartedMinute": "うち {price} は開始した1分ごと、残りは秒単位の課金です。",
   "phoneCallButton": "呼び出す",
   "phoneDialingButton": "呼び出し中…",
   "phoneMicRequired": "マイクアクセスを許可して呼び出してください。",

@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "কলার আইডি",
   "phoneCallerIdPlaceholder": "সংস্থার ডিফল্ট",
   "phonePricePerMinute": "{price} প্রতি মিনিটে",
+  "phoneStartedMinute": "এর মধ্যে {price} প্রতিটি শুরু হওয়া মিনিটের জন্য; বাকিটা সেকেন্ড হিসেবে।",
   "phoneCallButton": "কল",
   "phoneDialingButton": "কল করা হচ্ছে…",
   "phoneMicRequired": "এই কল করার জন্য মাইক্রোফোনের অনুমতি দিন।",

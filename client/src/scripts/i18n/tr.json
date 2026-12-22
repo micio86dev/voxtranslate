@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "Çağrı kimliği",
   "phoneCallerIdPlaceholder": "Kuruluş varsayılanı",
   "phonePricePerMinute": "{price} / dk",
+  "phoneStartedMinute": "Bunun {price} kadarı başlayan her dakika için, kalanı saniye bazında ücretlendirilir.",
   "phoneCallButton": "Ara",
   "phoneDialingButton": "Ara…",
   "phoneMicRequired": "Bu arama için mikrofon erişimine izin verin.",

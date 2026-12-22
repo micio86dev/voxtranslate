@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "Soittajan tunniste",
   "phoneCallerIdPlaceholder": "Organisaation oletus",
   "phonePricePerMinute": "{price} per minuutti",
+  "phoneStartedMinute": "Tästä {price} jokaiselta alkavalta minuutilta; loput sekunneittain.",
   "phoneCallButton": "Soita",
   "phoneDialingButton": "Soitetaan…",
   "phoneMicRequired": "Salli mikrofonin käyttö soittamiseen.",

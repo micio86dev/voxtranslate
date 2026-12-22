@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "Ringar-ID",
   "phoneCallerIdPlaceholder": "Organisasjonsstandard",
   "phonePricePerMinute": "{price} per minutt",
+  "phoneStartedMinute": "Av dette {price} per påbyrja minutt; resten per sekund.",
   "phoneCallButton": "Ring",
   "phoneDialingButton": "Ringer…",
   "phoneMicRequired": "Tillat mikrofon-tilgang for å ringe dette samtalet.",

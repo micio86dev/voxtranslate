@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "I-ID yomshayela",
   "phoneCallerIdPlaceholder": "I-Organisation eyinhloko",
   "phonePricePerMinute": "{price} ngomzuzu",
+  "phoneStartedMinute": "Kulokho, {price} ngomzuzu ngamunye oqalile; okusele ngomzuzwana.",
   "phoneCallButton": "Shayela",
   "phoneDialingButton": "Sishayela…",
   "phoneMicRequired": "Vumela ukufinyelela kumakrofoni ukuze uhlele lo musho.",

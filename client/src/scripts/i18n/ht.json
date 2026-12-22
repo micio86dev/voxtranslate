@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "ID Apèlè",
   "phoneCallerIdPlaceholder": "Default òganizasyon",
   "phonePricePerMinute": "{price} pa minit",
+  "phoneStartedMinute": "Ladan l, {price} pou chak minit ki kòmanse; rès la pa segonn.",
   "phoneCallButton": "Apèl",
   "phoneDialingButton": "Apèl…",
   "phoneMicRequired": "Pèmèt aksè mikwofòn pou fè apèl la.",

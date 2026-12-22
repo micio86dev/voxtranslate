@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "ID e thirrësit",
   "phoneCallerIdPlaceholder": "Parazgjedhja e organizatës",
   "phonePricePerMinute": "{price} për minutë",
+  "phoneStartedMinute": "Nga të cilat {price} për çdo minutë të filluar; pjesa tjetër për sekondë.",
   "phoneCallButton": "Thirr",
   "phoneDialingButton": "Po thirret…",
   "phoneMicRequired": "Lejoni qasje mikrofon për të bërë këtë thirrje.",

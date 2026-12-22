@@ -20,7 +20,8 @@ statement from two sides:
 margin = markup / (1 + markup)          markup = margin / (1 - margin)
 ```
 
-So the house default of **25% markup IS a 20% gross margin**. Nothing was reinvented for
+So the house default of **25% markup IS a 20% gross margin**. Telephone numbers follow it too:
+`VOIP_NUMBER_MARKUP_PERCENT` defaults to 25. Nothing was reinvented for
 VoIP; a guard was put over the existing convention, expressed in the units the business
 actually reasons in.
 
@@ -98,7 +99,12 @@ no second currency.
    dial time**, with a `voip_hold` ledger row. This is what makes concurrent dials safe:
    the money is already gone, so the second dial simply finds a smaller balance. A
    check-then-act balance test is racy no matter how carefully it is written.
-3. **Meter.** Per-second accrual through `CreditAccumulator`, `Decimal` throughout.
+3. **Meter.** The carrier bills whole minutes (22 Dec 2026: 60 s invoiced for a 31 s call), so
+   the network part of the price, `telephony` + `media_streaming`, is charged per **started
+   minute**. Everything else is charged by the second. The part agreed at quote time is kept on
+   the call (`quoted_per_started_minute`); a call without one was quoted before the rule and is
+   charged entirely by the second. A fraction of a second counts as a second.
+   A call at its maximum duration is ended a few seconds early, so it does not start one more.
 4. **Settle.** On hangup: refund the unused part (`voip_hold_release`), or charge the
    overrun (`voip_overage`). One transaction. Idempotent — a redelivered hangup cannot
    refund twice.

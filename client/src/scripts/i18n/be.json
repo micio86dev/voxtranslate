@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "Ідэнтыфікатар абывальніка",
   "phoneCallerIdPlaceholder": "Прадвызначана для арганізацыі",
   "phonePricePerMinute": "{price} за хвіліну",
+  "phoneStartedMinute": "З іх {price} за кожную пачатую хвіліну; астатняе пасекундна.",
   "phoneCallButton": "Званіць",
   "phoneDialingButton": "Званіе…",
   "phoneMicRequired": "Дазвольце доступ да мікрафона для званя.",

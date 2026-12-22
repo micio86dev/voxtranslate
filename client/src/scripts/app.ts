@@ -2357,6 +2357,7 @@ const phoneProjectSel = $<HTMLSelectElement>('phone-project');
 const phoneCallerIdInput = $<HTMLSelectElement>('phone-caller-id');
 const phoneQuoteBox = $('phone-quote');
 const phoneQuotePrice = $('phone-quote-price');
+const phoneQuoteStarted = $('phone-quote-started');
 const phoneQuoteDisclosure = $('phone-quote-disclosure');
 const phoneCallBtn = $<HTMLButtonElement>('phone-call-btn');
 const phoneCancelBtn = $<HTMLButtonElement>('phone-cancel-btn');
@@ -2622,6 +2623,11 @@ function renderPhoneQuote(quote: VoipQuote): void {
     '{price}',
     `${quote.currency} ${quote.price_per_minute}`,
   );
+  const started = Number(quote.per_started_minute ?? 0) > 0;
+  phoneQuoteStarted.textContent = started
+    ? t('phoneStartedMinute').replace('{price}', `${quote.currency} ${quote.per_started_minute}`)
+    : '';
+  show(phoneQuoteStarted, started);
   const lines = [t(disclosureSummaryKey(quote))];
   if (willAskConsent(quote)) lines.push(t('phone.disclosure.willAsk'));
   phoneQuoteDisclosure.textContent = lines.join(' ');
