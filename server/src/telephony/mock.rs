@@ -1395,6 +1395,7 @@ mod tests {
                 leg_id: leg.clone(),
                 billed_seconds: 42,
                 cost: rust_decimal::Decimal::new(123, 4),
+                rate_per_minute: None,
                 codec: Some(MediaCodec::L16),
                 hangup_cause: Some(FailureReason::Unmapped),
             },

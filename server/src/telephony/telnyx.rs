@@ -255,6 +255,75 @@ impl TelnyxProvider {
 /// pipeline verbatim on every failure.
 const MAX_ERROR_DETAIL: usize = 400;
 
+/// The record type that carries a leg's termination cost.
+const CDR_RECORD_TYPE: &str = "sip-trunking";
+/// Rows asked for at a time, and how many pages are read when the leg filter is refused.
+const CDR_PAGE: usize = 50;
+const CDR_SCAN_PAGES: u32 = 4;
+
+fn detail_rows(body: &Value) -> Result<&Vec<Value>, ProviderError> {
+    body.get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ProviderError::Malformed {
+            detail: "detail records missing \"data\"".to_string(),
+        })
+}
+
+/// A money field, which this API sends as a string.
+fn decimal_field(row: &Value, name: &str) -> Option<Decimal> {
+    match row.get(name)? {
+        Value::String(s) => s.trim().parse().ok(),
+        Value::Number(n) => n.to_string().parse().ok(),
+        _ => None,
+    }
+}
+
+/// The cost of `leg`, from a page of detail records. Pure.
+///
+/// Refuses rather than guesses: a record of ours whose cost cannot be read, is negative, or
+/// is not in dollars is an error, never a zero — a zero reads as "this call was free", and
+/// everything downstream of it (margin, alerts, the learned rate) would believe it.
+fn cdr_for_leg(body: &Value, leg: &LegId) -> Result<Option<Cdr>, ProviderError> {
+    let ours: Vec<&Value> = detail_rows(body)?
+        .iter()
+        .filter(|r| r.get("call_control_id").and_then(Value::as_str) == Some(leg.as_str()))
+        .collect();
+    if ours.is_empty() {
+        return Ok(None);
+    }
+    let malformed = |what: &str| ProviderError::Malformed {
+        detail: format!("detail record: {what}"),
+    };
+    let (mut cost, mut billed, mut rate) = (Decimal::ZERO, 0u64, None);
+    for r in ours {
+        match r.get("currency").and_then(Value::as_str) {
+            Some(c) if c.eq_ignore_ascii_case("USD") => {}
+            _ => return Err(malformed("cost is not in USD")),
+        }
+        // Present but empty = the call is there and has not been priced yet.
+        if r.get("cost")
+            .is_none_or(|c| c.is_null() || c.as_str() == Some(""))
+        {
+            return Ok(None);
+        }
+        let c = decimal_field(r, "cost").ok_or_else(|| malformed("unreadable cost"))?;
+        if c < Decimal::ZERO {
+            return Err(malformed("negative cost"));
+        }
+        cost += c;
+        billed += r.get("billed_sec").and_then(Value::as_u64).unwrap_or(0);
+        rate = rate.or(decimal_field(r, "rate").filter(|r| *r > Decimal::ZERO));
+    }
+    Ok(Some(Cdr {
+        leg_id: leg.clone(),
+        billed_seconds: billed,
+        cost,
+        rate_per_minute: rate,
+        codec: None,
+        hangup_cause: None,
+    }))
+}
+
 /// How many pages of recordings a lookup reads before giving up (100 each).
 const RECORDING_LOOKUP_PAGES: u32 = 5;
 
@@ -1021,6 +1090,22 @@ fn parse_number_order_event(event_type: &str, payload: &Value) -> ProviderEventK
     }
 }
 
+/// Whether [`normalise`] gives this event type a meaning of its own.
+fn is_modelled(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        "call.initiated"
+            | "call.answered"
+            | "call.hangup"
+            | "call.dtmf.received"
+            | "call.recording.saved"
+            | "call.recording.error"
+            | "streaming.started"
+            | "streaming.stopped"
+            | "streaming.failed"
+    )
+}
+
 /// Normalise a verified body into a domain event.
 fn normalise(body: &[u8]) -> Result<ProviderEvent, WebhookError> {
     let root: Value = serde_json::from_slice(body).map_err(|e| WebhookError::Malformed {
@@ -1055,14 +1140,38 @@ fn normalise(body: &[u8]) -> Result<ProviderEvent, WebhookError> {
         });
     }
 
-    let leg = env
-        .data
-        .payload
-        .call_control_id
-        .clone()
-        .ok_or_else(|| WebhookError::Malformed {
-            detail: "event has no call_control_id".into(),
-        })?;
+    // A cost notice is not modelled until its shape has been seen: log the field names once
+    // per event, never a value, so the day it is needed the evidence is in the log.
+    if env.data.event_type == "call.cost" {
+        let mut fields = Vec::new();
+        shape_of(
+            root.pointer("/data/payload").unwrap_or(&Value::Null),
+            "",
+            &mut fields,
+        );
+        tracing::info!(?fields, "call.cost event shape (names and types only)");
+    }
+    let Some(leg) = env.data.payload.call_control_id.clone() else {
+        // An event we act on is meaningless without its leg, and refusing it is right. One we
+        // do not model is simply not about a leg: refusing THAT tells the carrier a delivery
+        // failed, and it retries something that can never succeed.
+        if is_modelled(&env.data.event_type) {
+            return Err(WebhookError::Malformed {
+                detail: "event has no call_control_id".into(),
+            });
+        }
+        return Ok(ProviderEvent {
+            provider: TELNYX_ID,
+            detail: Default::default(),
+            event_id: env.data.id,
+            leg_id: LegId::new(""),
+            client_state: None,
+            occurred_at: env.data.occurred_at,
+            kind: ProviderEventKind::Unhandled {
+                raw_type: env.data.event_type,
+            },
+        });
+    };
 
     let kind = match env.data.event_type.as_str() {
         // Telnyx reports both directions as `call.initiated` and distinguishes them with
@@ -1501,19 +1610,56 @@ impl TelephonyProvider for TelnyxProvider {
         }))
     }
 
-    /// Per-leg cost is **not** available from this provider synchronously.
+    /// The carrier's own record of a finished leg: `GET /v2/detail_records`.
     ///
-    /// Telnyx rates calls asynchronously and exposes the result through batched usage
-    /// reports, not on the hangup webhook. Rather than invent a parser for an endpoint
-    /// whose shape has not been confirmed against a live account, this reports the
-    /// capability as absent. The reconcile job then leaves
-    /// `voip_calls.actual_provider_cost_usd` NULL and the call shows as **unreconciled**
-    /// in the margin report — a visible gap, which is the whole point. Wiring the usage
-    /// report is a credential-dependent step, tracked in `docs/voip-telnyx-setup.md`.
-    async fn fetch_cdr(&self, _leg: &LegId) -> Result<Option<Cdr>, ProviderError> {
-        Err(ProviderError::Unsupported {
-            operation: "fetch a per-leg CDR synchronously",
-        })
+    /// Written against the shape a live account returned on 2026-12-22 (logged by
+    /// [`Self::probe_usage_reports`], names and types only), not against documentation.
+    ///
+    /// The match on `call_control_id` is made HERE whatever the filter did. If the filter is
+    /// not honoured the page holds other calls, and charging one call's cost to another would
+    /// be worse than having none; if it is refused outright, the most recent pages are read
+    /// instead. `Ok(None)` = not rated yet.
+    ///
+    /// This is the termination leg only. Voice API, media streaming and recording are billed
+    /// under other record types whose shape has not been seen — see the probe.
+    async fn fetch_cdr(&self, leg: &LegId) -> Result<Option<Cdr>, ProviderError> {
+        let base = [
+            (
+                "filter[record_type]".to_string(),
+                CDR_RECORD_TYPE.to_string(),
+            ),
+            ("page[size]".to_string(), CDR_PAGE.to_string()),
+        ];
+        let mut q = base.to_vec();
+        q.push(("filter[call_control_id]".into(), leg.as_str().into()));
+        match self.get_json("/v2/detail_records", &q).await {
+            Ok(Some(body)) => {
+                if let Some(cdr) = cdr_for_leg(&body, leg)? {
+                    return Ok(Some(cdr));
+                }
+                if detail_rows(&body)?.is_empty() {
+                    return Ok(None);
+                }
+                // Rows, none of them ours: the filter was ignored. Fall through and look.
+            }
+            Ok(None) => return Ok(None),
+            Err(ProviderError::DestinationRefused | ProviderError::Malformed { .. }) => {}
+            Err(e) => return Err(e),
+        }
+        for page in 1..=CDR_SCAN_PAGES {
+            let mut q = base.to_vec();
+            q.push(("page[number]".into(), page.to_string()));
+            let Some(body) = self.get_json("/v2/detail_records", &q).await? else {
+                return Ok(None);
+            };
+            if let Some(cdr) = cdr_for_leg(&body, leg)? {
+                return Ok(Some(cdr));
+            }
+            if detail_rows(&body)?.len() < CDR_PAGE {
+                break;
+            }
+        }
+        Ok(None)
     }
 
     /// **Not available from the API.** Verified against a live EU account:
@@ -1551,6 +1697,25 @@ impl TelephonyProvider for TelnyxProvider {
         let q = vec![rt, ("page[size]".to_string(), "1".to_string())];
         if let Some(v) = self.get_json("/v2/detail_records", &q).await? {
             shape_of(&v, "", &mut out.fields);
+        }
+        // The other things a call is billed for. Each is asked for on its own and a refusal is
+        // only a type this account does not have: the names are prefixed so the log says which
+        // record a field belongs to.
+        for kind in ["call-control", "media-streaming", "recording"] {
+            let q = [
+                ("filter[record_type]".to_string(), kind.to_string()),
+                ("page[size]".to_string(), "1".to_string()),
+            ];
+            if let Ok(Some(v)) = self.get_json("/v2/detail_records", &q).await {
+                let mut fields = Vec::new();
+                shape_of(&v, "", &mut fields);
+                out.fields.extend(
+                    fields
+                        .into_iter()
+                        .filter(|(n, _)| !n.starts_with("meta."))
+                        .map(|(n, t)| (format!("{kind}:{n}"), t)),
+                );
+            }
         }
         Ok(out)
     }
@@ -2159,6 +2324,38 @@ mod tests {
     // Response shape verified against
     // developers.telnyx.com/api-reference/call-recordings/retrieve-a-call-recording
     // (2026-09-16): `data.download_urls.{mp3,wav}`, both optional strings.
+
+    #[test]
+    fn a_legs_cost_is_read_from_its_own_record_and_never_guessed() {
+        // The field names and types a live account returned on 2026-12-22.
+        let row = |leg: &str, cost: Value, currency: &str| {
+            json!({ "call_control_id": leg, "cost": cost, "currency": currency,
+                    "billed_sec": 60, "rate": "0.0211", "prefix": "34665" })
+        };
+        let leg = LegId::new("v3:ours");
+        let body = json!({ "data": [row("v3:other", json!("9.99"), "USD"),
+                                    row("v3:ours", json!("0.0211"), "USD")] });
+        let cdr = cdr_for_leg(&body, &leg).unwrap().expect("our record");
+        assert_eq!(cdr.cost, "0.0211".parse().unwrap());
+        assert_eq!(cdr.billed_seconds, 60);
+        assert_eq!(cdr.rate_per_minute, Some("0.0211".parse().unwrap()));
+
+        // Not there, or there and not priced yet: no answer, which is not a zero.
+        let none = json!({ "data": [row("v3:other", json!("9.99"), "USD")] });
+        assert_eq!(cdr_for_leg(&none, &leg).unwrap(), None);
+        let unrated = json!({ "data": [row("v3:ours", Value::Null, "USD")] });
+        assert_eq!(cdr_for_leg(&unrated, &leg).unwrap(), None);
+
+        // Ours, and not readable as dollars: refused.
+        for bad in [
+            row("v3:ours", json!("abc"), "USD"),
+            row("v3:ours", json!("-1"), "USD"),
+            row("v3:ours", json!("0.02"), "EUR"),
+        ] {
+            assert!(cdr_for_leg(&json!({ "data": [bad] }), &leg).is_err());
+        }
+        assert!(cdr_for_leg(&json!({}), &leg).is_err());
+    }
 
     #[test]
     fn a_lost_recording_is_matched_on_its_own_leg_and_no_other() {
@@ -2868,18 +3065,20 @@ mod tests {
         assert!(d.len() <= MAX_ERROR_DETAIL);
     }
 
-    #[tokio::test]
-    async fn a_per_leg_cdr_is_reported_as_unsupported_rather_than_faked() {
-        // The provider rates asynchronously through batched usage reports. Returning a
-        // made-up zero here would show every call at 100% margin, which is worse than
-        // showing it as unreconciled.
-        let p = TelnyxProvider::new(cfg(), 300);
+    #[test]
+    fn a_signed_event_that_is_not_about_a_leg_is_accepted_not_bounced_back() {
+        let body = json!({ "data": {
+            "id": "e", "event_type": "call.cost", "occurred_at": "2026-12-22T13:32:00Z",
+            "payload": { "total_cost": "0.0109" }
+        }});
+        let ev = normalise(body.to_string().as_bytes()).unwrap();
         assert_eq!(
-            p.fetch_cdr(&LegId::new("v3:x")).await.unwrap_err(),
-            ProviderError::Unsupported {
-                operation: "fetch a per-leg CDR synchronously"
+            ev.kind,
+            ProviderEventKind::Unhandled {
+                raw_type: "call.cost".into()
             }
         );
+        assert_eq!(ev.leg_id.as_str(), "");
     }
 
     // ---- regulatory requirements (spec 0119) -----------------------------------

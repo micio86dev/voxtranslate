@@ -262,6 +262,8 @@ pub struct Cdr {
     pub billed_seconds: u64,
     /// What this leg cost us, total, in USD.
     pub cost: Decimal,
+    /// The per-minute price the carrier applied, when it says.
+    pub rate_per_minute: Option<Decimal>,
     /// Negotiated codec, for the quality record.
     pub codec: Option<MediaCodec>,
     /// Carrier hangup cause, already mapped.

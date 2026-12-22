@@ -3857,6 +3857,139 @@ async fn a_call_nobody_asked_to_analyse_is_left_alone() {
     assert_eq!(body["ai_analysis_requested"], serde_json::json!(false));
 }
 
+// ---- the carrier's own price ----------------------------------------------
+
+#[tokio::test]
+async fn a_reconciled_call_teaches_the_next_quote_its_price_and_drops_the_stale_margin() {
+    // Production's windows: fresh for 30 days, used with a margin up to 180.
+    let mut voip = VoipConfig::test_default();
+    voip.rate_max_age_secs = 30 * 86_400;
+    voip.rate_stale_max_age_secs = 180 * 86_400;
+    let Some(srv) = setup_with_voip(Some(voip)).await else {
+        eprintln!("skipping — no DATABASE_URL");
+        return;
+    };
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing(&srv, org, &jwt, 5).await;
+    // A prefix of its own, on a deck row 99 days old: used, with the 25% safety margin.
+    let sub = format!("{:04}", rand_suffix() % 10_000);
+    let prefix = format!("39345{sub}");
+    let to = format!("+{prefix}123");
+    sqlx::query(
+        "INSERT INTO voip_rates (provider, prefix, description, cost_per_minute, fetched_at)
+         VALUES ('mock', $1, 'IT test', 0.0211, now() - interval '99 days')
+         ON CONFLICT (provider, prefix, origination) DO UPDATE
+            SET cost_per_minute = 0.0211, fetched_at = now() - interval '99 days'",
+    )
+    .bind(&prefix)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+    let quote = || async {
+        let r: Value = client()
+            .post(format!(
+                "{}/api/business/organizations/{org}/voip/quote",
+                base(&srv)
+            ))
+            .bearer_auth(&jwt)
+            .json(&json!({"destination": to}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        r
+    };
+    let before = quote().await;
+    assert_eq!(before["rate_stale"], true, "{before}");
+
+    let res = client()
+        .post(dial_url(&srv, org))
+        .bearer_auth(&jwt)
+        .json(&json!({"destination": to, "source_language": "es", "target_language": "it"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let call = Uuid::parse_str(
+        res.json::<Value>().await.unwrap()["call_id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let leg: String = sqlx::query_scalar(
+        "UPDATE voip_calls SET status = 'completed', ended_at = now(), duration_seconds = 31,
+                customer_charge_usd = 0.08 WHERE id = $1 RETURNING provider_leg_ids[1]",
+    )
+    .bind(call)
+    .fetch_one(&srv.pool)
+    .await
+    .unwrap();
+    let leg = LegId::new(leg);
+    let provider = srv.provider.clone().unwrap();
+    let d = |s: &str| Decimal::from_str_exact(s).unwrap();
+    provider.set_cdr(
+        &leg,
+        voxtranslate_server::telephony::Cdr {
+            leg_id: leg.clone(),
+            billed_seconds: 31,
+            cost: d("0.0103"),
+            rate_per_minute: Some(d("0.02")),
+            codec: None,
+            hangup_cause: None,
+        },
+    );
+    voxtranslate_server::voip::cost::reconcile_costs(
+        &srv.pool,
+        provider.as_ref(),
+        &srv.state.config,
+        200,
+    )
+    .await
+    .unwrap();
+
+    let (status, carrier, total, billed): (String, Decimal, Decimal, i32) = sqlx::query_as(
+        "SELECT provider_cost_status, actual_provider_cost_usd, provider_cost_total_usd, billed_sec
+           FROM voip_calls WHERE id = $1",
+    )
+    .bind(call)
+    .fetch_one(&srv.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (status.as_str(), carrier, billed),
+        ("reconciled", d("0.0103"), 31)
+    );
+    assert!(total > carrier, "translation is part of what the call cost");
+
+    // The next quote stands on what the carrier charged this morning, not on September.
+    let after = quote().await;
+    assert_eq!(after["rate_stale"], false, "{after}");
+    let price = |q: &Value| d(q["price_per_minute"].as_str().unwrap());
+    assert!(price(&after) < price(&before), "{before} -> {after}");
+    // And none of it is shown to the customer.
+    let detail: Value = client()
+        .get(format!("{}/{call}", dial_url(&srv, org)))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail["cost_status"], "final");
+    for k in [
+        "provider_cost_quote",
+        "provider_cost_total_usd",
+        "destination_margin",
+        "provider_rate_per_min",
+    ] {
+        assert!(detail.get(k).is_none(), "{k} must stay server-side");
+    }
+}
+
 // ---- recording: honest before the call, complete after it -----------------
 
 async fn dial_recorded(srv: &Server, org: Uuid, jwt: &str) -> (StatusCode, Value) {

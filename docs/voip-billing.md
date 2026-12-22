@@ -134,12 +134,33 @@ true. There is a test that fails if it is changed back.
 
 ## 7. Fail-closed pricing
 
-A destination with **no rate**, or a rate older than `VOIP_RATE_MAX_AGE_SECS` (default 24h),
-is **refused** — `rate_unavailable` — not dialed at a guessed price.
+How old a price may be, and what happens to it:
 
-That is a real availability cost, taken on purpose. The alternative is discovering the
-price on the invoice. A rate-deck sync that produces nothing therefore stops every call
-immediately, which is loud, rather than mispricing them quietly, which is not.
+| Age of the rate row | What a call is priced at |
+|---|---|
+| up to `VOIP_RATE_MAX_AGE_SECS` (30 days) | the deck price |
+| up to `VOIP_RATE_STALE_MAX_AGE_SECS` (180 days) | the deck price + `VOIP_RATE_STALE_MARGIN` (25%) |
+| older, or no row at all | **refused**, `rate_unavailable` |
+
+A call the carrier has already invoiced beats the deck: its actual per-minute rate is kept in
+`voip_rate_observations` for the same prefix and used, without the safety margin, while it is
+itself under 30 days old.
+
+Refusing is a real availability cost, taken on purpose. The alternative is discovering the
+price on the invoice.
+
+### What a call really cost
+
+Every finished call is matched to the carrier's own record (`GET /v2/detail_records`), and its
+margin is computed on the real termination cost plus the modelled translation, media and
+recording. Two alerts, each logged once per call with the destination prefix and counted in
+`voxtranslate_voip_margin_breaches_total`:
+
+- `voip_margin_below_floor`: the whole call earned less than `VOIP_MIN_GROSS_MARGIN_PERCENT` (20).
+- `voip_destination_margin_low`: the carrier leg alone earned less than
+  `VOIP_MIN_DESTINATION_MARGIN_PERCENT` (20). A good margin on translation does not hide it.
+
+A call with no carrier record after 7 days is marked `unavailable` / `no_carrier_record`.
 
 ## 8. Spend controls
 

@@ -416,6 +416,8 @@ pub struct Rate {
     /// Older than the fresh window but inside the stale one: `cost_per_minute` already
     /// carries the safety margin, and admins are warned the deck needs re-importing.
     pub stale: bool,
+    /// The price comes from a call the carrier has already invoiced, not from the deck.
+    pub observed: bool,
 }
 
 /// How old a deck row may be before it stops pricing a call.
@@ -902,6 +904,7 @@ mod tests {
             fetched_at: Utc::now() - Duration::hours(age_hours),
             origination: String::new(),
             stale: false,
+            observed: false,
         }
     }
 
