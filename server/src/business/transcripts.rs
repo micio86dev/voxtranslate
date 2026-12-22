@@ -223,6 +223,12 @@ pub async fn get_transcript(
         json!({}),
     );
 
+    // Phone calls carry the state of their analysis here too: the page that shows the
+    // transcript is the page that shows the summary, and it was guessing.
+    let ai = crate::voip::analysis::states(pool, session_id)
+        .await
+        .map_err(db_err)?;
+
     match row {
         Some(t) => {
             let translated: Vec<String> = t
@@ -239,6 +245,7 @@ pub async fn get_transcript(
                 "duration_seconds": t.duration_seconds,
                 "word_count": t.word_count,
                 "translated_languages": translated,
+                "ai_tasks": ai,
             }))
             .into_response())
         }
@@ -264,7 +271,8 @@ pub async fn get_transcript(
                     None => (status, None),
                 };
                 Ok(Json(json!({
-                    "status": status, "reason": reason, "source": "live", "segments": []
+                    "status": status, "reason": reason, "source": "live", "segments": [],
+                    "ai_tasks": ai,
                 }))
                 .into_response())
             } else {
@@ -277,6 +285,7 @@ pub async fn get_transcript(
                     "duration_seconds": live.duration_seconds,
                     "word_count": live.word_count,
                     "translated_languages": [],
+                    "ai_tasks": ai,
                 }))
                 .into_response())
             }

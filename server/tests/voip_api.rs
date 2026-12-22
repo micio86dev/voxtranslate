@@ -3750,7 +3750,7 @@ async fn an_analysis_the_caller_asked_for_is_queued_once_and_only_once() {
     ));
 
     // Not finished, and no transcript: nothing may be queued yet.
-    voxtranslate_server::voip::webhook::enqueue_ai_analysis(&state, 50)
+    voxtranslate_server::voip::analysis::enqueue_ai_analysis(&state, 50)
         .await
         .unwrap();
     let stamp: Option<chrono::DateTime<chrono::Utc>> =
@@ -3785,7 +3785,7 @@ async fn an_analysis_the_caller_asked_for_is_queued_once_and_only_once() {
     .await
     .unwrap();
 
-    voxtranslate_server::voip::webhook::enqueue_ai_analysis(&state, 50)
+    voxtranslate_server::voip::analysis::enqueue_ai_analysis(&state, 50)
         .await
         .unwrap();
 
@@ -3798,7 +3798,7 @@ async fn an_analysis_the_caller_asked_for_is_queued_once_and_only_once() {
     let first = stamp.expect("a finished call with a transcript must be queued");
 
     // The sweep runs every minute for ever. A second pass must find nothing to do.
-    voxtranslate_server::voip::webhook::enqueue_ai_analysis(&state, 50)
+    voxtranslate_server::voip::analysis::enqueue_ai_analysis(&state, 50)
         .await
         .unwrap();
     let stamp: Option<chrono::DateTime<chrono::Utc>> =
@@ -3849,6 +3849,232 @@ async fn a_call_nobody_asked_to_analyse_is_left_alone() {
         .await
         .unwrap();
     assert_eq!(body["ai_analysis_requested"], serde_json::json!(false));
+}
+
+// ---- every analysis ends, and each half on its own (078) ------------------
+
+/// A finished call that asked for both halves, with something said in it.
+async fn analysed_call(srv: &Server, org: Uuid, owner: Uuid, minutes_ago: i32) -> (Uuid, Uuid) {
+    let call = make_call(srv, org, owner).await;
+    let session: Uuid = sqlx::query_scalar(
+        "UPDATE voip_calls SET status = 'completed', ai_analysis_requested = TRUE,
+                ai_summary_requested = TRUE, ai_sentiment_requested = TRUE,
+                transcription_status = 'ready', ended_at = now() - make_interval(mins => $2)
+          WHERE id = $1 RETURNING session_id",
+    )
+    .bind(call)
+    .bind(minutes_ago)
+    .fetch_one(&srv.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO transcript_events (session_id, event_type, speaker_peer_id, speaker_name,
+                                        original_text, original_lang, translations, ts)
+         VALUES ($1, 'speech', 'p1', 'Phone', 'ciao', 'it', '{}'::jsonb, now())",
+    )
+    .bind(session)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+    (call, session)
+}
+
+async fn ai_task(srv: &Server, call: Uuid, feature: &str) -> (String, Option<String>, i32) {
+    sqlx::query_as(
+        "SELECT status, error, attempts FROM voip_ai_tasks WHERE call_id = $1 AND feature = $2",
+    )
+    .bind(call)
+    .bind(feature)
+    .fetch_one(&srv.pool)
+    .await
+    .unwrap()
+}
+
+/// Put a half in `running` with the job it would have, as the sweep leaves it.
+async fn running(
+    srv: &Server,
+    call: Uuid,
+    feature: &str,
+    attempts: i32,
+    job: Option<(&str, &str)>,
+) {
+    sqlx::query(
+        "INSERT INTO voip_ai_tasks (call_id, feature, status, attempts, started_at)
+         VALUES ($1, $2, 'running', $3, now() - interval '10 minutes')
+         ON CONFLICT (call_id, feature) DO UPDATE
+            SET status = 'running', attempts = $3, started_at = now() - interval '10 minutes'",
+    )
+    .bind(call)
+    .bind(feature)
+    .bind(attempts)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+    if let Some((status, error)) = job {
+        sqlx::query(
+            "INSERT INTO ai_jobs (session_id, user_id, feature, params_key, status, error, updated_at)
+             SELECT session_id, user_id, $2, 'k', $3, NULLIF($4, ''), now() - interval '5 minutes'
+               FROM voip_calls WHERE id = $1
+             ON CONFLICT (session_id, feature, params_key) DO UPDATE
+                SET status = $3, error = NULLIF($4, ''), updated_at = now() - interval '5 minutes'",
+        )
+        .bind(call)
+        .bind(feature)
+        .bind(status)
+        .bind(error)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    }
+}
+
+async fn settle_ai(srv: &Server) {
+    voxtranslate_server::voip::analysis::settle_ai_tasks(&srv.pool, 500)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_analysis_whose_process_died_is_retried_then_reported_never_left_running() {
+    let srv = srv!();
+    let (owner, _) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    let (call, _) = analysed_call(&srv, org, owner, 5).await;
+
+    // A deploy killed the job mid-run: still `pending`, heartbeat long gone.
+    running(&srv, call, "report", 1, Some(("pending", ""))).await;
+    // And one that was marked running but never got a job at all.
+    running(&srv, call, "sentiment", 1, None).await;
+    settle_ai(&srv).await;
+    for f in ["report", "sentiment"] {
+        let (status, error, _) = ai_task(&srv, call, f).await;
+        assert_eq!(
+            (status.as_str(), error.as_deref()),
+            ("waiting", Some("interrupted")),
+            "{f}"
+        );
+    }
+    // Out of attempts: it ends, with its reason.
+    running(&srv, call, "report", 3, Some(("pending", ""))).await;
+    settle_ai(&srv).await;
+    let (status, error, _) = ai_task(&srv, call, "report").await;
+    assert_eq!(
+        (status.as_str(), error.as_deref()),
+        ("failed", Some("interrupted"))
+    );
+}
+
+#[tokio::test]
+async fn a_failed_half_never_reruns_the_half_that_already_exists() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    let (call, session) = analysed_call(&srv, org, owner, 5).await;
+    sqlx::query(
+        "INSERT INTO session_reports (session_id, user_id, format, lang, markdown, model, cost)
+         VALUES ($1, $2, 'structured', 'it', '# ok', 'm', 0)",
+    )
+    .bind(session)
+    .bind(owner)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+    running(&srv, call, "report", 1, Some(("done", ""))).await;
+    running(&srv, call, "sentiment", 1, Some(("failed", "groq"))).await;
+    settle_ai(&srv).await;
+    assert_eq!(ai_task(&srv, call, "report").await.0, "ready");
+    assert_eq!(ai_task(&srv, call, "sentiment").await.0, "waiting");
+
+    // Not worth retrying: reported at once.
+    running(
+        &srv,
+        call,
+        "sentiment",
+        1,
+        Some(("failed", "insufficient_credits")),
+    )
+    .await;
+    settle_ai(&srv).await;
+    let (status, error, _) = ai_task(&srv, call, "sentiment").await;
+    assert_eq!(
+        (status.as_str(), error.as_deref()),
+        ("failed", Some("insufficient_credits"))
+    );
+
+    // The page can say exactly that, and the caller can ask again — for the failed half only.
+    let url = format!(
+        "{}/api/business/organizations/{org}/voip/calls/{call}",
+        base(&srv)
+    );
+    let d: Value = client()
+        .get(&url)
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(d["ai_tasks"]["report"]["status"], "ready", "{d}");
+    assert_eq!(d["ai_tasks"]["sentiment"]["error"], "insufficient_credits");
+    let r = client()
+        .post(format!("{url}/ai/retry"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::ACCEPTED);
+    assert_eq!(ai_task(&srv, call, "sentiment").await.0, "waiting");
+    assert_eq!(
+        ai_task(&srv, call, "report").await.0,
+        "ready",
+        "never charged again"
+    );
+    let r = client()
+        .post(format!("{url}/ai/retry"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CONFLICT, "nothing left to retry");
+
+    // An administrator cannot spend the caller's balance.
+    let (admin, admin_jwt) = user(&srv).await;
+    add_member(&srv, org, admin, "admin").await;
+    let r = client()
+        .post(format!("{url}/ai/retry"))
+        .bearer_auth(&admin_jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn an_analysis_with_nothing_to_analyse_ends_as_soon_as_the_transcript_does() {
+    let srv = srv!();
+    let (owner, _) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    let (call, _) = analysed_call(&srv, org, owner, 3).await;
+    sqlx::query("UPDATE voip_calls SET transcription_status = 'failed' WHERE id = $1")
+        .bind(call)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    settle_ai(&srv).await;
+    let (status, error, _) = ai_task(&srv, call, "report").await;
+    assert_eq!(
+        (status.as_str(), error.as_deref()),
+        ("failed", Some("no_transcript"))
+    );
+    // The words turn up after all.
+    sqlx::query("UPDATE voip_calls SET transcription_status = 'ready' WHERE id = $1")
+        .bind(call)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    settle_ai(&srv).await;
+    assert_eq!(ai_task(&srv, call, "report").await.0, "waiting");
 }
 
 // ---- sentiment enqueued alongside the report (fixed 1.58.5) ---------------
@@ -3920,7 +4146,7 @@ async fn the_sweep_also_queues_the_text_only_sentiment_analysis_the_caller_asked
         srv.pool.clone(),
     ));
 
-    voxtranslate_server::voip::webhook::enqueue_ai_analysis(&state, 50)
+    voxtranslate_server::voip::analysis::enqueue_ai_analysis(&state, 50)
         .await
         .unwrap();
 
@@ -3943,7 +4169,7 @@ async fn the_sweep_also_queues_the_text_only_sentiment_analysis_the_caller_asked
 
     // Idempotent: a second sweep tick (the sweep runs every minute forever) must not
     // enqueue a second sentiment job either — same one-time gate the report job relies on.
-    voxtranslate_server::voip::webhook::enqueue_ai_analysis(&state, 50)
+    voxtranslate_server::voip::analysis::enqueue_ai_analysis(&state, 50)
         .await
         .unwrap();
     let sentiment_jobs: i64 = sqlx::query_scalar(

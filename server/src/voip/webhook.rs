@@ -26,6 +26,7 @@ use crate::db::Pool;
 use crate::telephony::{
     LegId, ProviderEvent, ProviderEventKind, TelephonyProvider, WebhookError, WebhookHeaders,
 };
+use crate::voip::analysis;
 use crate::voip::pricing;
 use crate::voip::reservation;
 use crate::voip::state::{next, CallEvent, CallState};
@@ -597,13 +598,13 @@ pub async fn run_sweep(state: crate::AppState, interval: std::time::Duration, ba
             Err(e) => tracing::error!(error = %e, "voip transcript settle sweep failed"),
         }
 
-        match settle_ai_analysis_state(pool, batch).await {
+        match analysis::settle_ai_tasks(pool, batch).await {
             Ok(0) => {}
             Ok(n) => tracing::info!(count = n, "settled AI analysis states"),
             Err(e) => tracing::error!(error = %e, "voip ai analysis state sweep failed"),
         }
 
-        match enqueue_ai_analysis(&state, batch).await {
+        match analysis::enqueue_ai_analysis(&state, batch).await {
             Ok(0) => {}
             Ok(n) => tracing::info!(count = n, "queued AI analysis for finished calls"),
             Err(e) => tracing::error!(error = %e, "voip ai analysis sweep failed"),
@@ -634,7 +635,7 @@ pub async fn run_sweep(state: crate::AppState, interval: std::time::Duration, ba
 pub struct StuckStates {
     /// Transcript still `live` long after the call ended.
     pub transcript: i64,
-    /// AI analysis asked for, never queued, no error recorded, long after the call ended.
+    /// AI analysis still waiting or running long after the call ended.
     pub analysis: i64,
     /// A completed call the carrier has not been matched against for hours.
     pub provider_cost_missing: i64,
@@ -684,9 +685,11 @@ pub async fn report_stuck_states_in(
         "SELECT
             count(*) FILTER (WHERE transcription_status = 'live'
                                AND ended_at < now() - interval '30 minutes'),
-            count(*) FILTER (WHERE ai_analysis_requested AND ai_analysis_enqueued_at IS NULL
-                               AND ai_analysis_error IS NULL AND status IN ('completed', 'failed')
-                               AND ended_at < now() - interval '1 hour'),
+            count(*) FILTER (WHERE status IN ('completed', 'failed')
+                               AND ended_at < now() - interval '1 hour'
+                               AND EXISTS (SELECT 1 FROM voip_ai_tasks t
+                                            WHERE t.call_id = voip_calls.id
+                                              AND t.status IN ('waiting', 'running'))),
             count(*) FILTER (WHERE status = 'completed' AND provider_cost_status IS NULL
                                AND ended_at < now() - interval '3 hours')
            FROM voip_calls
@@ -702,9 +705,6 @@ pub async fn report_stuck_states_in(
         provider_cost_missing,
     })
 }
-
-/// Most times an analysis is retried before it is reported as failed.
-const AI_MAX_ATTEMPTS: i32 = 3;
 
 /// How long after a call ends we keep waiting for speech before saying there was none.
 ///
@@ -793,294 +793,6 @@ pub async fn settle_transcripts(pool: &Pool, limit: i64) -> Result<usize, sqlx::
         );
     }
     Ok((closed + ready + empty) as usize)
-}
-
-/// Give every requested analysis an honest end state, in three passes.
-///
-/// Before this, an analysis that could not run looked exactly like one that had not run
-/// YET: the dashboard showed "generating" for ever. A call with nothing to analyse, a job
-/// that failed transiently and a job that failed for good are three different facts and the
-/// customer is owed the right one.
-///
-/// 1. **No transcript** — the call ended long enough ago that none is coming (capture was
-///    declined, or the engine produced no speech). Recorded as `no_transcript` and the call
-///    is stamped so the enqueue sweep stops reconsidering it.
-/// 2. **Transient failure** — the model or the platform failed BEFORE any charge (the report
-///    deducts credits only after it has generated), so retrying costs the customer nothing.
-///    Up to [`AI_MAX_ATTEMPTS`], then it stays failed.
-/// 3. **Final failure** — a non-transient error, or retries used up: the job's reason is
-///    copied onto the call so the detail page can show it.
-pub async fn settle_ai_analysis_state(pool: &Pool, limit: i64) -> Result<usize, sqlx::Error> {
-    let limit = limit.clamp(1, 200);
-    let mut touched = 0usize;
-
-    let none = sqlx::query(
-        "UPDATE voip_calls c
-            SET ai_analysis_enqueued_at = COALESCE(c.ai_analysis_enqueued_at, now()),
-                ai_analysis_error = 'no_transcript', updated_at = now()
-          WHERE c.id IN (
-                SELECT c2.id FROM voip_calls c2
-                 WHERE c2.ai_analysis_requested AND c2.ai_analysis_enqueued_at IS NULL
-                   AND c2.ai_analysis_error IS NULL
-                   AND c2.status IN ('completed', 'failed')
-                   AND c2.ended_at < now() - make_interval(secs => $1)
-                   AND NOT EXISTS (SELECT 1 FROM transcript_events te
-                                    WHERE te.session_id = c2.session_id
-                                      AND te.event_type = 'speech')
-                 LIMIT $2)",
-    )
-    .bind(TRANSCRIPT_WAIT_SECS as f64)
-    .bind(limit)
-    .execute(pool)
-    .await?
-    .rows_affected();
-    touched += none as usize;
-
-    // Transient: re-open the call for the enqueue sweep. The failed job row is reclaimed by
-    // `ai::jobs::claim`, which treats a terminal job as free.
-    let retried = sqlx::query(
-        "UPDATE voip_calls c
-            SET ai_analysis_enqueued_at = NULL,
-                ai_analysis_attempts = c.ai_analysis_attempts + 1,
-                ai_analysis_last_attempt_at = now(), ai_analysis_error = NULL,
-                updated_at = now()
-          WHERE c.id IN (
-                SELECT c2.id FROM voip_calls c2
-                  JOIN ai_jobs j ON j.session_id = c2.session_id
-                                AND j.feature IN ('report', 'sentiment')
-                 WHERE c2.ai_analysis_requested AND c2.ai_analysis_enqueued_at IS NOT NULL
-                   AND j.status = 'failed' AND j.error IN ('groq', 'unavailable', 'db')
-                   AND c2.ai_analysis_attempts < $1
-                   -- Back off: 2, 4, 6 minutes after the last attempt.
-                   AND COALESCE(c2.ai_analysis_last_attempt_at, j.updated_at)
-                       < now() - make_interval(mins => 2 * (c2.ai_analysis_attempts + 1))
-                 LIMIT $2)",
-    )
-    .bind(AI_MAX_ATTEMPTS)
-    .bind(limit)
-    .execute(pool)
-    .await?
-    .rows_affected();
-    touched += retried as usize;
-
-    // Final: a failure that will not be retried is written onto the call.
-    let failed = sqlx::query(
-        "UPDATE voip_calls c
-            SET ai_analysis_error = j.error, updated_at = now()
-           FROM ai_jobs j
-          WHERE j.session_id = c.session_id AND j.feature IN ('report', 'sentiment')
-            AND j.status = 'failed' AND c.ai_analysis_requested
-            AND c.ai_analysis_enqueued_at IS NOT NULL
-            AND c.ai_analysis_error IS DISTINCT FROM j.error
-            AND (j.error NOT IN ('groq', 'unavailable', 'db')
-                 OR c.ai_analysis_attempts >= $1)",
-    )
-    .bind(AI_MAX_ATTEMPTS)
-    .execute(pool)
-    .await?
-    .rows_affected();
-    touched += failed as usize;
-
-    Ok(touched)
-}
-
-/// Enqueue the AI analysis for finished calls whose caller asked for one (spec 0111, R23).
-///
-/// A sweep rather than a webhook side effect, and that is not a shortcut. The analysis
-/// reads the *finished* transcript, and a transcript is finished when the room closes —
-/// which happens on a timer (`RoomManager::prune`), not on the carrier's hangup event.
-/// Enqueueing from the hangup webhook would routinely summarise a transcript that is still
-/// being written.
-///
-/// It **spends the customer's credits**, so two things are load-bearing. The consent is
-/// the tick the caller made at dial time with the price in front of them — there is no
-/// second confirmation, because a report nobody asked for twice is worse than one they
-/// asked for once. And `ai_analysis_enqueued_at` is stamped when the job is claimed, so a
-/// call is considered exactly once even though the sweep runs every minute forever.
-pub async fn enqueue_ai_analysis(
-    state: &crate::AppState,
-    batch: i64,
-) -> Result<usize, sqlx::Error> {
-    let (Some(pool), Some(svc)) = (state.pool.as_ref(), state.transcripts.as_ref()) else {
-        return Ok(0);
-    };
-    let Some(cfg) = state.config.billing.as_ref() else {
-        // No billing configured means no way to charge for it, and generating it free is
-        // not a decision a sweep gets to make.
-        return Ok(0);
-    };
-
-    // `ended_at` on the SESSION, not the call: the call ends when the carrier says so, the
-    // transcript ends when the room does. Waiting for the later of the two is what stops
-    // this summarising half a conversation.
-    let rows: Vec<(Uuid, Uuid, Option<Uuid>, String, bool, bool)> = sqlx::query_as(
-        "SELECT c.id, c.session_id, c.user_id, c.source_language,
-                c.ai_summary_requested, c.ai_sentiment_requested
-         FROM voip_calls c
-         JOIN call_sessions s ON s.id = c.session_id
-         WHERE c.ai_analysis_requested
-           AND c.ai_analysis_enqueued_at IS NULL
-           AND c.status IN ('completed', 'failed')
-           AND s.ended_at IS NOT NULL
-           AND EXISTS (SELECT 1 FROM transcript_events te
-                       WHERE te.session_id = c.session_id AND te.event_type = 'speech')
-         ORDER BY s.ended_at
-         LIMIT $1",
-    )
-    .bind(batch.clamp(1, 100))
-    .fetch_all(pool)
-    .await?;
-
-    let mut enqueued = 0usize;
-    for (call_id, session_id, user_id, lang, want_summary, want_sentiment) in rows {
-        // No account means nobody to charge and nobody to deliver it to. Stamped anyway so
-        // the sweep stops reconsidering a row it can never act on.
-        let Some(user_id) = user_id else {
-            mark_ai_enqueued(pool, call_id).await?;
-            continue;
-        };
-
-        let export = match svc.export(session_id).await {
-            Ok(Some(doc)) if !doc.events.is_empty() => doc,
-            // Purged by retention, or empty after all. Either way there is nothing to
-            // summarise and nothing to wait for.
-            Ok(_) => {
-                mark_ai_enqueued(pool, call_id).await?;
-                continue;
-            }
-            Err(e) => {
-                tracing::error!(%call_id, error = %e, "transcript export failed; will retry");
-                continue;
-            }
-        };
-
-        let cost = crate::ai::report::report_cost(&cfg.ai, export.session.duration_seconds);
-        let params_key = format!("md\u{1f}{lang}\u{1f}");
-
-        // Stamped BEFORE the claim. A crash between the two costs the customer a report
-        // they paid nothing for; the other order costs them a second charge on every sweep
-        // until the process stops crashing.
-        mark_ai_enqueued(pool, call_id).await?;
-
-        // Only the half that was asked for. The checkbox used to be one switch and ran both;
-        // now a summary alone is a summary alone, and nothing is charged for a sentiment read
-        // nobody opted into.
-        let report_claim = if want_summary {
-            crate::ai::jobs::claim(pool, session_id, user_id, "report", &params_key).await
-        } else {
-            Ok(crate::ai::jobs::Claim::AlreadyRunning(Uuid::nil()))
-        };
-        match report_claim {
-            Ok(crate::ai::jobs::Claim::Owned(job_id)) => {
-                let st = state.clone();
-                let p = pool.clone();
-                let lang = lang.clone();
-                tokio::spawn(crate::ai::jobs::run(p.clone(), job_id, async move {
-                    crate::api::run_report_inner(
-                        st,
-                        session_id,
-                        user_id,
-                        export,
-                        cost,
-                        "md".to_string(),
-                        lang,
-                        None,
-                    )
-                    .await
-                }));
-                enqueued += 1;
-            }
-            // Someone opened the call and pressed the button first. Theirs is the same
-            // report; charging for a second one would be charging twice for one thing.
-            Ok(crate::ai::jobs::Claim::AlreadyRunning(_)) => {}
-            Err(e) => tracing::error!(%call_id, error = %e, "ai analysis claim failed"),
-        }
-
-        // Owner decision (1.58.5): "AI summary + sentiment" must produce BOTH — before
-        // this, only the report above ever ran, and the checkbox silently dropped its
-        // other half. Reuses `ai::sentiment`'s own cost function and background body (the
-        // same ones `POST /api/sessions/{id}/sentiment` uses) rather than a second pricing
-        // path to drift out of sync with the first. Re-exports the transcript here rather
-        // than cloning `export` above (`TranscriptExport` isn't `Clone`) — cheap on a sweep
-        // that runs once a minute, and it is exactly what the manual endpoint does too.
-        //
-        // TEXT-ONLY (AI Act, docs/ai-act-realtime-audio-exemption.md): this export is the
-        // transcript's text, the very same shape the report job just read — never audio.
-        let sentiment_source = if want_sentiment {
-            svc.export(session_id).await
-        } else {
-            Ok(None)
-        };
-        match sentiment_source {
-            Ok(Some(sentiment_export)) if !sentiment_export.events.is_empty() => {
-                // Same cache-then-charge contract `sentiment_generate` enforces: a call
-                // whose sentiment was already produced (e.g. requested manually before
-                // this sweep tick ran) must not be billed a second time just because the
-                // sweep also asked for it. `ai_analysis_enqueued_at` above already makes
-                // the SWEEP itself run this exactly once per call; this guards the other
-                // half — a manual request racing ahead of it.
-                //
-                // The lookup fails CLOSED: if it errors (pool exhausted, query timeout) we
-                // cannot tell "not analyzed yet" from "already analyzed", and guessing the
-                // former is exactly how a second charge would slip through. Skip instead.
-                let already_analyzed =
-                    match crate::ai::sentiment::get_sentiment(pool, session_id).await {
-                        Ok(existing) => existing.is_some(),
-                        Err(e) => {
-                            tracing::error!(
-                                %call_id,
-                                error = %e,
-                                "sentiment cache lookup failed; not charging for a second analysis"
-                            );
-                            true
-                        }
-                    };
-                if !already_analyzed {
-                    let sentiment_cost = crate::ai::sentiment::sentiment_cost(
-                        &cfg.ai,
-                        sentiment_export.session.participants.len(),
-                        sentiment_export.session.duration_seconds,
-                    );
-                    match crate::ai::jobs::claim(pool, session_id, user_id, "sentiment", "").await {
-                        Ok(crate::ai::jobs::Claim::Owned(job_id)) => {
-                            let st = state.clone();
-                            let p = pool.clone();
-                            tokio::spawn(crate::ai::jobs::run(p.clone(), job_id, async move {
-                                crate::api::run_sentiment_inner(
-                                    st,
-                                    session_id,
-                                    user_id,
-                                    sentiment_export,
-                                    sentiment_cost,
-                                )
-                                .await
-                            }));
-                        }
-                        Ok(crate::ai::jobs::Claim::AlreadyRunning(_)) => {}
-                        Err(e) => {
-                            tracing::error!(%call_id, error = %e, "ai sentiment claim failed")
-                        }
-                    }
-                }
-            }
-            Ok(_) => {} // purged, or truly empty — nothing to analyze.
-            Err(e) => {
-                tracing::error!(%call_id, error = %e, "sentiment transcript export failed")
-            }
-        }
-    }
-    Ok(enqueued)
-}
-
-async fn mark_ai_enqueued(pool: &Pool, call_id: Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE voip_calls SET ai_analysis_enqueued_at = now(), updated_at = now()
-         WHERE id = $1 AND ai_analysis_enqueued_at IS NULL",
-    )
-    .bind(call_id)
-    .execute(pool)
-    .await?;
-    Ok(())
 }
 
 /// Record what a finished call actually cost us, and shout if we sold it below the floor.
@@ -1962,63 +1674,6 @@ mod tests {
         assert_eq!(st, "saved");
     }
 
-    /// A finished call that asked for an analysis, for the settle-state tests.
-    async fn finished_with_analysis(f: &Fx, minutes_ago: i32) {
-        sqlx::query(
-            "UPDATE voip_calls SET status = 'completed', ai_analysis_requested = TRUE,
-                 transcription_status = 'ready',
-                 ended_at = now() - make_interval(mins => $2) WHERE id = $1",
-        )
-        .bind(f.call)
-        .bind(minutes_ago)
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn an_analysis_with_nothing_to_analyse_ends_as_no_transcript_not_as_pending() {
-        let Some(f) = setup(1000, "0.60").await else {
-            eprintln!("skipping — no DATABASE_URL");
-            return;
-        };
-        // Too soon: a transcript may still be arriving.
-        finished_with_analysis(&f, 0).await;
-        settle_ai_analysis_state(&f.pool, 200).await.unwrap();
-        let e: Option<String> =
-            sqlx::query_scalar("SELECT ai_analysis_error FROM voip_calls WHERE id = $1")
-                .bind(f.call)
-                .fetch_one(&f.pool)
-                .await
-                .unwrap();
-        assert_eq!(e, None);
-
-        finished_with_analysis(&f, 30).await;
-        settle_transcripts(&f.pool, 500).await.unwrap();
-        settle_ai_analysis_state(&f.pool, 200).await.unwrap();
-        let (e, enq, ts, tr): (
-            Option<String>,
-            Option<chrono::DateTime<Utc>>,
-            String,
-            Option<String>,
-        ) = sqlx::query_as(
-            "SELECT ai_analysis_error, ai_analysis_enqueued_at, transcription_status,
-                        transcription_reason FROM voip_calls WHERE id = $1",
-        )
-        .bind(f.call)
-        .fetch_one(&f.pool)
-        .await
-        .unwrap();
-        assert_eq!(e.as_deref(), Some("no_transcript"));
-        assert!(
-            enq.is_some(),
-            "stamped so the enqueue sweep stops looking at it"
-        );
-        // And the transcript that "finished" with no speech says so.
-        assert_eq!(ts, "failed");
-        assert_eq!(tr.as_deref(), Some("no_speech_captured"));
-    }
-
     /// One line of speech, so the call has a transcript and a concurrent "no transcript" pass
     /// (the sweep is global and the test database is shared) cannot claim it.
     async fn with_speech(f: &Fx) {
@@ -2032,111 +1687,6 @@ mod tests {
         .execute(&f.pool)
         .await
         .unwrap();
-    }
-
-    async fn failed_job(f: &Fx, error: &str) {
-        let user: Uuid = sqlx::query_scalar("SELECT user_id FROM voip_calls WHERE id = $1")
-            .bind(f.call)
-            .fetch_one(&f.pool)
-            .await
-            .unwrap();
-        sqlx::query(
-            "INSERT INTO ai_jobs (session_id, user_id, feature, params_key, status, error,
-                                  updated_at)
-             VALUES ($1, $2, 'report', 'md', 'failed', $3, now() - interval '1 hour')
-             ON CONFLICT (session_id, feature, params_key)
-             DO UPDATE SET status = 'failed', error = $3, updated_at = now() - interval '1 hour'",
-        )
-        .bind(f.session)
-        .bind(user)
-        .bind(error)
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_transient_analysis_failure_is_retried_a_bounded_number_of_times_then_reported() {
-        let Some(f) = setup(1000, "0.60").await else {
-            eprintln!("skipping — no DATABASE_URL");
-            return;
-        };
-        sqlx::query(
-            "UPDATE voip_calls SET status = 'completed', ai_analysis_requested = TRUE,
-                 ai_analysis_enqueued_at = now() - interval '2 hours', ended_at = now() - interval '2 hours'
-             WHERE id = $1",
-        )
-        .bind(f.call)
-        .execute(&f.pool)
-        .await
-        .unwrap();
-        with_speech(&f).await;
-        failed_job(&f, "groq").await;
-
-        // Attempt 1: re-opened for the enqueue sweep, error cleared.
-        settle_ai_analysis_state(&f.pool, 200).await.unwrap();
-        let (n, enq): (i32, Option<chrono::DateTime<Utc>>) = sqlx::query_as(
-            "SELECT ai_analysis_attempts, ai_analysis_enqueued_at FROM voip_calls WHERE id = $1",
-        )
-        .bind(f.call)
-        .fetch_one(&f.pool)
-        .await
-        .unwrap();
-        // At least once: the sweep is global and the database is shared, so a concurrent
-        // test's pass may have run it too. What matters is that it was re-opened.
-        assert!(n >= 1, "attempts {n}");
-        assert!(enq.is_none(), "re-opened so the sweep claims the job again");
-
-        // The sweep ran and failed again, three times over: no more retries, and the
-        // reason is on the call.
-        sqlx::query(
-            "UPDATE voip_calls SET ai_analysis_attempts = 3,
-                 ai_analysis_enqueued_at = now() - interval '1 hour' WHERE id = $1",
-        )
-        .bind(f.call)
-        .execute(&f.pool)
-        .await
-        .unwrap();
-        failed_job(&f, "groq").await;
-        settle_ai_analysis_state(&f.pool, 200).await.unwrap();
-        let (n, e): (i32, Option<String>) = sqlx::query_as(
-            "SELECT ai_analysis_attempts, ai_analysis_error FROM voip_calls WHERE id = $1",
-        )
-        .bind(f.call)
-        .fetch_one(&f.pool)
-        .await
-        .unwrap();
-        assert_eq!(n, 3, "bounded");
-        assert_eq!(e.as_deref(), Some("groq"));
-    }
-
-    #[tokio::test]
-    async fn a_failure_that_is_not_transient_is_reported_at_once_and_never_retried() {
-        let Some(f) = setup(1000, "0.60").await else {
-            eprintln!("skipping — no DATABASE_URL");
-            return;
-        };
-        sqlx::query(
-            "UPDATE voip_calls SET status = 'completed', ai_analysis_requested = TRUE,
-                 ai_analysis_enqueued_at = now() - interval '2 hours', ended_at = now() - interval '2 hours'
-             WHERE id = $1",
-        )
-        .bind(f.call)
-        .execute(&f.pool)
-        .await
-        .unwrap();
-        with_speech(&f).await;
-        failed_job(&f, "insufficient_credits").await;
-        settle_ai_analysis_state(&f.pool, 200).await.unwrap();
-        let (n, e): (i32, Option<String>) = sqlx::query_as(
-            "SELECT ai_analysis_attempts, ai_analysis_error FROM voip_calls WHERE id = $1",
-        )
-        .bind(f.call)
-        .fetch_one(&f.pool)
-        .await
-        .unwrap();
-        assert_eq!(n, 0);
-        assert_eq!(e.as_deref(), Some("insufficient_credits"));
     }
 
     #[tokio::test]

@@ -21,7 +21,7 @@ then 0.25.0 / 1.72.0 for T10-T12. Runner: `cargo test`, vitest, `astro check`, P
 ## Tasks
 
 - [x] T1 (S1) transcript for a phone alone in the room; status decided from stored speech
-- [ ] T2 (S2) AI analysis always reaches a terminal state, per half
+- [x] T2 (S2) AI analysis always reaches a terminal state, per half (migration 078)
 - [ ] T3 (S3) recording availability before the call, recovery after it
 - [ ] T4 (S4) provider cost from Telnyx detail records, learned rates
 - [ ] T5 (S5) one price breakdown everywhere, margin guardrail
@@ -41,3 +41,8 @@ All units run inline: they share `voip/webhook.rs`, `voip/routes.rs` and the das
   the acceptance list quoted in Specs. Plan approved the same day.
 - T1 root cause: engines open one session per language of the other peers; with no operator browser `targets=[]` and the audio
   was dropped. Pinned by `a_lone_phone_is_transcribed_for_the_operator_who_has_not_joined`: 0 rows without the fix, 1 with it.
+- T2 also found that NO automatic phone summary had ever been stored since `05e24d47`: the sweep asked for format `md`, the
+  table accepts only `structured`/`freeform`, so each one was generated, charged and lost. Pinned by
+  `a_finished_phone_call_ends_with_a_stored_summary_and_sentiment_charged_once` (red with `md`, green now).
+- Open question for the user: phone AI analysis is charged to the CALLER's personal balance, not to the organisation. Existing
+  behaviour, left unchanged.
