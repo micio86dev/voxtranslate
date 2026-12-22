@@ -61,6 +61,10 @@ pub fn routes() -> Router<AppState> {
             post(hangup),
         )
         .route(
+            "/api/business/organizations/{org_id}/voip/calls/{call_id}/ai/retry",
+            post(retry_analysis),
+        )
+        .route(
             "/api/business/organizations/{org_id}/voip/calls/{call_id}/dtmf",
             post(send_dtmf),
         )
@@ -1325,7 +1329,44 @@ pub async fn detail(
     // `CallDetailRow::cost_status`. Reconciliation is reported as `pending` rather than as
     // a zero, because a zero reads as "this call was free", which is a very different
     // claim from "the provider has not rated it yet". See docs/voip-telnyx-setup.md §7.
-    Ok(Json(r).into_response())
+    let ai = crate::voip::analysis::states(pool, r.session_id)
+        .await
+        .map_err(db_err)?;
+    let mut body = serde_json::to_value(&r).unwrap_or_default();
+    body["ai_tasks"] = ai;
+    Ok(Json(body).into_response())
+}
+
+/// `POST …/voip/calls/{id}/ai/retry` — run the failed half of a call's analysis again.
+///
+/// Only the person who placed the call: the analysis is charged to the account that asked for
+/// it, and an administrator must not be able to spend a colleague's balance.
+pub async fn retry_analysis(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((org_id, call_id)): Path<(Uuid, Uuid)>,
+) -> Result<Response, Response> {
+    let pool = require_pool(&state)?;
+    require_role(pool, org_id, user.user_id, MEMBER).await?;
+    let mine: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM voip_calls WHERE id = $1 AND org_id = $2 AND user_id = $3)",
+    )
+    .bind(call_id)
+    .bind(org_id)
+    .bind(user.user_id)
+    .fetch_one(pool)
+    .await
+    .map_err(db_err)?;
+    if !mine {
+        return Err(not_found("call not found"));
+    }
+    let reopened = crate::voip::analysis::retry(pool, call_id)
+        .await
+        .map_err(db_err)?;
+    if reopened == 0 {
+        return Err(refuse(StatusCode::CONFLICT, "nothing_to_retry"));
+    }
+    Ok((StatusCode::ACCEPTED, Json(json!({ "reopened": reopened }))).into_response())
 }
 
 /// `GET …/voip/calls/{id}/recording` — a fresh, short-lived URL for a saved recording
