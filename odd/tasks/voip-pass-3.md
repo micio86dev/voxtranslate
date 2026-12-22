@@ -28,7 +28,7 @@ then 0.25.0 / 1.72.0 for T10-T12. Runner: `cargo test`, vitest, `astro check`, P
 - [x] T6 (S6) remove Enhanced from phone surfaces
 - [x] T7 (S7) operator audio in the dashboard; phone rooms are members-only and the call pays
 - [x] T8 (S8) consent evidence: keypress time, delay, stop latency (migration 080)
-- [ ] T9 (S6) analytics
+- [x] T9 (S6) analytics: one activity set, localized labels, test calls (migration 081)
 - [ ] T10 (S9) numbers
 - [ ] T11 (S9) inbound without forward
 - [ ] T12 (S10) profit report, version stamp

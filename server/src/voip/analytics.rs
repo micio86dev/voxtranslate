@@ -60,6 +60,27 @@ struct DayPoint {
     seconds: i64,
 }
 
+/// How many calls an admin has set aside as tests in the window. Said on every page that
+/// leaves them out.
+///
+/// One function for both pages, and not only to save lines: prepared statements are cached by
+/// their TEXT, so the same query bound as `i32` on one page and `i64` on the other fails on
+/// whichever page is opened second.
+pub async fn excluded_test_calls(
+    pool: &crate::db::Pool,
+    org_id: Uuid,
+    days: i64,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM voip_calls
+          WHERE org_id = $1 AND is_test AND started_at >= now() - make_interval(days => $2::int)",
+    )
+    .bind(org_id)
+    .bind(days as i32)
+    .fetch_one(pool)
+    .await
+}
+
 /// `GET …/voip/analytics?days=30` (admin+).
 ///
 /// ADMIN, matching the meeting analytics and the credits endpoint, and for the same
@@ -86,7 +107,8 @@ pub async fn summary(
                 COALESCE(sum(duration_seconds), 0)::bigint AS seconds,
                 COALESCE(sum(credits_consumed), 0)::bigint AS credits
            FROM voip_calls
-          WHERE org_id = $1 AND started_at >= now() - make_interval(days => $2::int)",
+          WHERE org_id = $1 AND NOT is_test
+            AND started_at >= now() - make_interval(days => $2::int)",
     )
     .bind(org_id)
     .bind(days as i32)
@@ -107,7 +129,8 @@ pub async fn summary(
                 count(*)::bigint AS calls,
                 COALESCE(sum(credits_consumed), 0)::bigint AS credits
            FROM voip_calls
-          WHERE org_id = $1 AND started_at >= now() - make_interval(days => $2::int)
+          WHERE org_id = $1 AND NOT is_test
+            AND started_at >= now() - make_interval(days => $2::int)
           GROUP BY 1 ORDER BY calls DESC LIMIT 10",
     )
     .await
@@ -118,7 +141,8 @@ pub async fn summary(
                 count(*)::bigint AS calls,
                 COALESCE(sum(credits_consumed), 0)::bigint AS credits
            FROM voip_calls
-          WHERE org_id = $1 AND started_at >= now() - make_interval(days => $2::int)
+          WHERE org_id = $1 AND NOT is_test
+            AND started_at >= now() - make_interval(days => $2::int)
           GROUP BY 1 ORDER BY calls DESC LIMIT 10",
     )
     .await
@@ -129,7 +153,8 @@ pub async fn summary(
                 count(*)::bigint AS calls,
                 COALESCE(sum(credits_consumed), 0)::bigint AS credits
            FROM voip_calls
-          WHERE org_id = $1 AND started_at >= now() - make_interval(days => $2::int)
+          WHERE org_id = $1 AND NOT is_test
+            AND started_at >= now() - make_interval(days => $2::int)
           GROUP BY 1 ORDER BY calls DESC",
     )
     .await
@@ -141,7 +166,8 @@ pub async fn summary(
                 COALESCE(sum(c.credits_consumed), 0)::bigint AS credits
            FROM voip_calls c
            LEFT JOIN projects p ON p.id = c.project_id
-          WHERE c.org_id = $1 AND c.started_at >= now() - make_interval(days => $2::int)
+          WHERE c.org_id = $1 AND NOT c.is_test
+            AND c.started_at >= now() - make_interval(days => $2::int)
           GROUP BY 1 ORDER BY calls DESC LIMIT 10",
     )
     .await
@@ -152,7 +178,8 @@ pub async fn summary(
                 count(*)::bigint AS calls,
                 COALESCE(sum(duration_seconds), 0)::bigint AS seconds
            FROM voip_calls
-          WHERE org_id = $1 AND started_at >= now() - make_interval(days => $2::int)
+          WHERE org_id = $1 AND NOT is_test
+            AND started_at >= now() - make_interval(days => $2::int)
           GROUP BY 1 ORDER BY 1",
     )
     .bind(org_id)
@@ -160,6 +187,10 @@ pub async fn summary(
     .fetch_all(pool)
     .await
     .map_err(db_err)?;
+
+    let test_calls = excluded_test_calls(pool, org_id, days)
+        .await
+        .map_err(db_err)?;
 
     // How calls ENDED and how consent went: the dimensions a "why did it fail" or "do
     // recipients accept the recording notice" question needs. All from stored facts
@@ -169,7 +200,8 @@ pub async fn summary(
                 count(*)::bigint AS calls,
                 COALESCE(sum(credits_consumed), 0)::bigint AS credits
            FROM voip_calls
-          WHERE org_id = $1 AND started_at >= now() - make_interval(days => $2::int)
+          WHERE org_id = $1 AND NOT is_test
+            AND started_at >= now() - make_interval(days => $2::int)
           GROUP BY 1 ORDER BY calls DESC LIMIT 10",
     )
     .await
@@ -180,7 +212,8 @@ pub async fn summary(
                 count(*)::bigint AS calls,
                 COALESCE(sum(credits_consumed), 0)::bigint AS credits
            FROM voip_calls
-          WHERE org_id = $1 AND started_at >= now() - make_interval(days => $2::int)
+          WHERE org_id = $1 AND NOT is_test
+            AND started_at >= now() - make_interval(days => $2::int)
             AND consent_status <> 'not_required'
           GROUP BY 1 ORDER BY calls DESC",
     )
@@ -191,7 +224,8 @@ pub async fn summary(
     // customer sees that the books are open without seeing what the carrier charged.
     let cost_open: i64 = sqlx::query_scalar(
         "SELECT count(*)::bigint FROM voip_calls
-          WHERE org_id = $1 AND started_at >= now() - make_interval(days => $2::int)
+          WHERE org_id = $1 AND NOT is_test
+            AND started_at >= now() - make_interval(days => $2::int)
             AND status = 'completed' AND duration_seconds > 0
             AND actual_provider_cost_usd IS NULL",
     )
@@ -235,6 +269,7 @@ pub async fn summary(
         "by_project": by_project,
         "by_outcome": by_outcome,
         "by_consent": by_consent,
+        "test_calls_excluded": test_calls,
         "calls_awaiting_carrier_match": cost_open,
         "calls_by_day": by_day,
         "telephony_credits_spent": telephony_spend,
