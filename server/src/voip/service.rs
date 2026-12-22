@@ -344,15 +344,12 @@ pub struct RateLookup {
     pub age_secs: Option<i64>,
 }
 
-/// Longest-prefix rate lookup with origination preference and a stale window.
-/// `None` rate refuses the call (R5). Logs the quote key so a refusal is explainable.
-pub async fn lookup_rate_detailed(
+/// Every deck row sharing the longest prefix that matches `dest`.
+async fn deck_candidates(
     pool: &Pool,
     provider: &str,
     dest: &E164,
-    origin_digits: Option<&str>,
-    cfg: &VoipConfig,
-) -> Result<RateLookup, sqlx::Error> {
+) -> Result<Vec<Rate>, sqlx::Error> {
     let rows: Vec<(String, String, Decimal, String, chrono::DateTime<Utc>)> = sqlx::query_as(
         "WITH best AS (
              SELECT max(length(prefix)) AS len FROM voip_rates
@@ -367,8 +364,7 @@ pub async fn lookup_rate_detailed(
     .fetch_all(pool)
     .await?;
 
-    let now = Utc::now();
-    let candidates: Vec<Rate> = rows
+    Ok(rows
         .into_iter()
         .map(
             |(prefix, origination, cost_per_minute, description, fetched_at)| Rate {
@@ -379,9 +375,88 @@ pub async fn lookup_rate_detailed(
                 fetched_at,
                 origination,
                 stale: false,
+                observed: false,
             },
         )
-        .collect();
+        .collect())
+}
+
+/// The `(prefix, origination)` of the deck row a call to `dest` is priced from, whatever its
+/// age: the row an observed price stands in for.
+pub(crate) async fn deck_row(
+    pool: &Pool,
+    provider: &str,
+    dest: &E164,
+    origin_digits: Option<&str>,
+) -> Result<Option<(String, String)>, sqlx::Error> {
+    let any_age = pricing::RateFreshness {
+        fresh_max: Duration::days(365_000),
+        stale_max: Duration::days(365_000),
+        margin: Decimal::ZERO,
+    };
+    let rows = deck_candidates(pool, provider, dest).await?;
+    Ok(pricing::pick_rate(rows, origin_digits, Utc::now(), any_age)
+        .ok()
+        .map(|r| (r.prefix, r.origination)))
+}
+
+/// Replace a deck price with the one the carrier was seen to charge, when that is newer.
+///
+/// The deck is a file downloaded by hand, and its age is paid for by the customer: past a
+/// month it carries a 25% safety margin. A call the carrier has already invoiced for the same
+/// row is better evidence — whether it came out dearer or cheaper — for as long as it is
+/// itself recent.
+async fn apply_observed_rate(
+    pool: &Pool,
+    provider: &str,
+    rows: &mut [Rate],
+    fresh_max: Duration,
+) -> Result<(), sqlx::Error> {
+    let Some(prefix) = rows.first().map(|r| r.prefix.clone()) else {
+        return Ok(());
+    };
+    let seen: Vec<(String, Decimal, chrono::DateTime<Utc>)> = sqlx::query_as(
+        "SELECT origination, rate_per_minute, observed_at FROM voip_rate_observations
+          WHERE provider = $1 AND prefix = $2 AND rate_per_minute > 0
+            AND observed_at > now() - make_interval(secs => $3)",
+    )
+    .bind(provider)
+    .bind(&prefix)
+    .bind(fresh_max.num_seconds() as f64)
+    .fetch_all(pool)
+    .await?;
+    for (origination, rate, at) in seen {
+        for r in rows
+            .iter_mut()
+            .filter(|r| r.origination == origination && at > r.fetched_at)
+        {
+            r.cost_per_minute = rate;
+            r.raw_cost_per_minute = rate;
+            r.fetched_at = at;
+            r.observed = true;
+        }
+    }
+    Ok(())
+}
+
+/// Longest-prefix rate lookup with origination preference and a stale window.
+/// `None` rate refuses the call (R5). Logs the quote key so a refusal is explainable.
+pub async fn lookup_rate_detailed(
+    pool: &Pool,
+    provider: &str,
+    dest: &E164,
+    origin_digits: Option<&str>,
+    cfg: &VoipConfig,
+) -> Result<RateLookup, sqlx::Error> {
+    let now = Utc::now();
+    let mut candidates = deck_candidates(pool, provider, dest).await?;
+    apply_observed_rate(
+        pool,
+        provider,
+        &mut candidates,
+        Duration::seconds(cfg.rate_max_age_secs.max(1)),
+    )
+    .await?;
     let newest = candidates.iter().map(|r| r.fetched_at).max();
     let matched_prefix = candidates.first().map(|r| r.prefix.clone());
     let age_secs = newest.map(|t| now.signed_duration_since(t).num_seconds());
@@ -755,7 +830,8 @@ pub async fn reprice_after_fallback(
 
     let updated = sqlx::query(
         "UPDATE voip_calls
-         SET engine_id = $2, quoted_price_per_min = $3, updated_at = now()
+         SET engine_id = $2, quoted_price_per_min = $3, provider_cost_quote = $5,
+             updated_at = now()
          WHERE id = $1
            AND engine_id = $4
            AND status NOT IN ('completed', 'failed')
@@ -765,6 +841,7 @@ pub async fn reprice_after_fallback(
     .bind(&fallback_engine.id)
     .bind(new_price)
     .bind(requested_engine_id)
+    .bind(crate::voip::cost::cost_quote(&cost))
     .execute(pool)
     .await
     .ok()?;
@@ -887,9 +964,9 @@ pub async fn dial(
              quoted_price_per_min, recording_status, transcription_status,
              ai_analysis_requested, attempt_key, quote_snapshot,
              recording_reason, transcription_reason, ai_analysis_reason,
-             ai_summary_requested, ai_sentiment_requested)
+             ai_summary_requested, ai_sentiment_requested, provider_cost_quote)
          VALUES ($1, $2, $3, $4, $22, $5, $6, 'outbound', $7, $8, $9, $10, $11, $12, $13, $14,
-                 'created', $15, $16, $17, $18, $19, $20, $21, $23, $24, $25, $26, $27, $28, $29)
+                 'created', $15, $16, $17, $18, $19, $20, $21, $23, $24, $25, $26, $27, $28, $29, $30)
          ON CONFLICT (org_id, attempt_key) WHERE attempt_key IS NOT NULL DO NOTHING
          RETURNING id",
     )
@@ -926,6 +1003,7 @@ pub async fn dial(
     // org's, and neither exists without a transcript (`intent.ai_analysis` already says so).
     .bind(intent.ai_analysis && opts.ai_summary && world.org.ai_summary_enabled)
     .bind(intent.ai_analysis && opts.ai_sentiment && world.org.ai_sentiment_enabled)
+    .bind(crate::voip::cost::cost_quote(&quote.cost))
     .fetch_optional(&mut *tx)
     .await?;
     // `None` = a concurrent request with the same attempt key inserted first and the unique
@@ -1199,13 +1277,14 @@ pub async fn warn_on_rate_deck(pool: &Pool, provider: &str, max_age_secs: i64) {
              `DATABASE_URL=… cargo run --bin voip-rates -- rates.csv` (docs/voip-telnyx-setup.md)."
         ),
         Ok(Some((rows, age))) if age > max_age => tracing::error!(
+            code = "voip_rate_deck_stale",
             %provider,
             rows,
             age_hours = age.num_hours(),
-            max_age_hours = max_age.num_hours(),
-            "VoIP rate deck is STALE — every call is being refused with `rate_unavailable`. \
-             Re-import it; a stale deck refuses calls rather than pricing them from numbers \
-             nobody has confirmed."
+            fresh_hours = max_age.num_hours(),
+            "VoIP rate deck is stale — calls are priced with a safety margin on top, and are \
+             refused once it passes VOIP_RATE_STALE_MAX_AGE_SECS. Re-import it. A destination \
+             the carrier has recently invoiced uses that price instead."
         ),
         // Loud before it bites, not after: a deck in its last fifth of life is one nobody
         // has to be surprised by. The whole point of this warning is that expiry stops
@@ -1215,7 +1294,7 @@ pub async fn warn_on_rate_deck(pool: &Pool, provider: &str, max_age_secs: i64) {
             rows,
             age_hours = age.num_hours(),
             expires_in_hours = (max_age - age).num_hours(),
-            "VoIP rate deck expires soon — re-import it before it starts refusing calls."
+            "VoIP rate deck goes stale soon — re-import it before a safety margin is added to every price."
         ),
         Ok(Some((rows, age))) => tracing::info!(
             %provider,
@@ -1315,6 +1394,7 @@ mod tests {
             fetched_at: Utc::now(),
             origination: String::new(),
             stale: false,
+            observed: false,
         }
     }
 

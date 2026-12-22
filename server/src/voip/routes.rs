@@ -774,6 +774,8 @@ pub async fn diagnostics(
             "expires_at": rate.map(|r| r.fetched_at + chrono::Duration::seconds(cfg.rate_stale_max_age_secs)),
             "description": rate.map(|r| r.description.clone()),
             "stale": rate.map(|r| r.stale),
+            // The price of a call the carrier already invoiced, standing in for the deck's.
+            "observed": rate.map(|r| r.observed),
             "origin_known": origin.is_some(),
         },
         "deck": deck.map(|(rows, age)| json!({

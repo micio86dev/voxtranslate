@@ -23,7 +23,7 @@ then 0.25.0 / 1.72.0 for T10-T12. Runner: `cargo test`, vitest, `astro check`, P
 - [x] T1 (S1) transcript for a phone alone in the room; status decided from stored speech
 - [x] T2 (S2) AI analysis always reaches a terminal state, per half (migration 078)
 - [x] T3 (S3) recording availability before the call, recovery after it, transcript rebuilt from the recording
-- [ ] T4 (S4) provider cost from Telnyx detail records, learned rates
+- [x] T4 (S4) provider cost from Telnyx detail records, learned rates, destination margin alert (migration 079)
 - [ ] T5 (S5) one price breakdown everywhere, margin guardrail
 - [ ] T6 (S6) remove Enhanced from phone surfaces
 - [ ] T7 (S7) operator audio in the dashboard
@@ -48,3 +48,5 @@ All units run inline: they share `voip/webhook.rs`, `voip/routes.rs` and the das
   behaviour, left unchanged.
 - T3: a dial with `record: true` is refused with `recording_unavailable_organization` / `_deployment`. Audio stays at Telnyx;
   a lost delivery notice is recovered by listing recordings and matching `call_control_id`. Not provable without a real call.
+- T4: `fetch_cdr` is written against the shape production logged on 22 Dec 2026 (`sip-trunking` records). Voice API, streaming and
+  recording live under other record types: probed by name only, priced from configuration until their shape is seen.

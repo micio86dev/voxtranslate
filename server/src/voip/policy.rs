@@ -342,6 +342,7 @@ mod tests {
             fetched_at: Utc::now(),
             origination: String::new(),
             stale: false,
+            observed: false,
         }
     }
 

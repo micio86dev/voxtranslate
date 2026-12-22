@@ -274,21 +274,11 @@ async fn list_requirements_matches_the_shape_parsing_was_written_against() {
     }
 }
 
-/// Documents the gap rather than pretending it away: the adapter reports per-leg CDR as
-/// unsupported, so cost reconciliation is not wired. Asserting the current behaviour means
-/// this test starts FAILING on the day someone implements it — which is the reminder to
-/// delete it and wire the reconcile.
+/// A leg that never existed has no record. Proves the endpoint, the record type and the
+/// credentials; the cost of a real call can only be read after one.
 #[tokio::test]
 #[ignore = "live provider"]
-async fn per_leg_cost_is_still_not_available_synchronously() {
+async fn an_unknown_leg_has_no_cost_record() {
     let Some(p) = provider() else { return };
-    let err = p
-        .fetch_cdr(&LegId::new("v3:none"))
-        .await
-        .expect_err("expected the documented Unsupported, not a value");
-    println!("as documented: {err}");
-    println!(
-        "Cost reconciliation stays unwired until the usage-report shape is confirmed \
-         against a live account — see docs/voip-telnyx-setup.md §6."
-    );
+    assert_eq!(p.fetch_cdr(&LegId::new("v3:none")).await.unwrap(), None);
 }

@@ -623,7 +623,7 @@ pub async fn run_sweep(state: crate::AppState, interval: std::time::Duration, ba
         }
 
         if let Some(provider) = state.telephony.as_deref() {
-            match reconcile_costs(pool, provider, &state.config, batch).await {
+            match crate::voip::cost::reconcile_costs(pool, provider, &state.config, batch).await {
                 Ok(0) => {}
                 Ok(n) => tracing::info!(count = n, "reconciled calls against provider cost"),
                 Err(e) => tracing::error!(error = %e, "voip cost reconcile failed"),
@@ -803,117 +803,6 @@ pub async fn settle_transcripts(pool: &Pool, limit: i64) -> Result<usize, sqlx::
         );
     }
     Ok((closed + ready + empty) as usize)
-}
-
-/// Record what a finished call actually cost us, and shout if we sold it below the floor.
-///
-/// R12. The margin guard is only worth anything if somebody checks the *realised* number:
-/// pricing proves the quote respects the floor, but the quote is built from the rate deck,
-/// and the invoice is built from what the carrier actually did.
-///
-/// **This is a no-op with Telnyx today.** That provider rates asynchronously through batched
-/// usage reports and its adapter reports per-leg CDR as `Unsupported` rather than inventing
-/// a zero — so affected calls stay `actual_provider_cost_usd IS NULL`, which reads as
-/// *unreconciled* rather than as profitable. The path is wired and tested against the mock
-/// so that the day the usage report lands, the alarm already exists.
-pub async fn reconcile_costs(
-    pool: &Pool,
-    provider: &dyn crate::telephony::TelephonyProvider,
-    config: &crate::config::Config,
-    limit: i64,
-) -> Result<usize, sqlx::Error> {
-    let Some(voip) = config.voip.as_ref() else {
-        return Ok(0);
-    };
-    let Ok(margin) = pricing::MarginPolicy::new(
-        pricing::usd_from_config(voip.min_gross_margin),
-        pricing::usd_from_config(voip.cost_safety_buffer),
-    ) else {
-        return Ok(0);
-    };
-
-    let rows: Vec<(Uuid, Vec<String>, Option<Decimal>)> = sqlx::query_as(
-        "SELECT id, provider_leg_ids, customer_charge_usd
-         FROM voip_calls
-         WHERE status = 'completed'
-           AND actual_provider_cost_usd IS NULL
-           AND ended_at IS NOT NULL
-           AND ended_at > now() - interval '7 days'
-         ORDER BY ended_at DESC
-         LIMIT $1",
-    )
-    .bind(limit.clamp(1, 200))
-    .fetch_all(pool)
-    .await?;
-
-    let mut done = 0;
-    for (call_id, legs, charged) in rows {
-        let mut cost = Decimal::ZERO;
-        let mut any = false;
-        for leg in &legs {
-            match provider.fetch_cdr(&LegId::new(leg.clone())).await {
-                Ok(Some(cdr)) => {
-                    cost += cdr.cost;
-                    any = true;
-                }
-                // Not rated yet is the normal state for a minute or two after hangup.
-                Ok(None) => {}
-                // The provider cannot tell us at all. Leave the row unreconciled rather
-                // than writing a zero that would read as "this call was free".
-                Err(e) => {
-                    // Say so on the calls themselves, once they are old enough that "not
-                    // rated yet" no longer explains the gap, so a finance reader sees an
-                    // open item with a reason instead of a blank. Never a cost.
-                    sqlx::query(
-                        "UPDATE voip_calls
-                            SET provider_cost_status = 'unavailable',
-                                provider_cost_reason = 'provider_cost_not_exposed'
-                          WHERE status = 'completed' AND actual_provider_cost_usd IS NULL
-                            AND ended_at < now() - interval '1 hour'
-                            AND provider_cost_status IS DISTINCT FROM 'unavailable'",
-                    )
-                    .execute(pool)
-                    .await?;
-                    tracing::debug!(error = %e, "provider cannot report per-call cost");
-                    return Ok(done);
-                }
-            }
-        }
-        if !any {
-            continue;
-        }
-
-        let charge = charged.unwrap_or(Decimal::ZERO);
-        let realised = pricing::realised_margin(charge, cost);
-        sqlx::query(
-            "UPDATE voip_calls
-             SET actual_provider_cost_usd = $2, gross_margin = $3, updated_at = now(),
-                 provider_cost_status = 'reconciled', provider_cost_reason = NULL
-             WHERE id = $1",
-        )
-        .bind(call_id)
-        .bind(cost)
-        .bind(realised)
-        .execute(pool)
-        .await?;
-
-        if !margin.is_respected(charge, cost) {
-            // Never absorbed quietly: a call sold below the floor is a pricing fact
-            // somebody has to see. The call id is safe to log; the number is not, and is
-            // not here.
-            crate::metrics::record_voip_margin_breach();
-            tracing::error!(
-                %call_id,
-                charged = %charge,
-                cost = %cost,
-                realised = ?realised,
-                floor = %margin.min_gross_margin(),
-                "translated call settled BELOW the configured gross-margin floor"
-            );
-        }
-        done += 1;
-    }
-    Ok(done)
 }
 
 /// End calls that have run past the shorter of the org's and the deployment's limit.
@@ -1969,13 +1858,14 @@ mod tests {
                 leg_id: leg.clone(),
                 billed_seconds: 60,
                 cost: "0.09".parse().unwrap(),
+                rate_per_minute: None,
                 codec: None,
                 hangup_cause: None,
             },
         );
 
         let before = margin_breaches();
-        let done = reconcile_costs(&f.pool, &p, &reconcile_config(), 50)
+        let done = crate::voip::cost::reconcile_costs(&f.pool, &p, &reconcile_config(), 200)
             .await
             .unwrap();
         assert!(done >= 1);
@@ -2027,7 +1917,7 @@ mod tests {
 
         // The mock returns None for a leg with no CDR set — "not rated yet".
         let p = crate::telephony::mock::MockTelephonyProvider::default();
-        reconcile_costs(&f.pool, &p, &reconcile_config(), 50)
+        crate::voip::cost::reconcile_costs(&f.pool, &p, &reconcile_config(), 200)
             .await
             .unwrap();
 
