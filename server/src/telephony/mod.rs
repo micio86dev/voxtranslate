@@ -558,6 +558,9 @@ pub struct NumberOffer {
     /// What a regulator wants before this number can carry traffic, in the provider's
     /// words. `None` means nothing is required — not "we did not ask".
     pub regulatory_requirement: Option<String>,
+    /// What the line can do, in the provider's words (`voice`, `sms`, `emergency`…). Empty
+    /// when the provider did not say, which is not the same as "nothing".
+    pub features: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -612,11 +615,12 @@ impl NumberStatus {
             "pending_regulatory" | "pending-regulatory" | "pending" => Self::PendingRegulatory,
             "regulatory_review" | "regulatory-review" => Self::RegulatoryReview,
             "regulatory_rejected" | "regulatory-rejected" => Self::RegulatoryRejected,
-            "active" => Self::Active,
+            // `success` is an ORDER's word for a number that is now live.
+            "active" | "success" => Self::Active,
             "suspended" => Self::Suspended,
             "releasing" => Self::Releasing,
             "released" | "deleted" => Self::Released,
-            "failed" => Self::Failed,
+            "failed" | "failure" | "cancelled" | "canceled" => Self::Failed,
             _ => Self::Ordering,
         }
     }
@@ -1116,7 +1120,10 @@ pub trait TelephonyProvider: Send + Sync {
 
     /// Give one back. Irreversible from the customer's point of view — somebody else may
     /// hold that number an hour later — so the product asks twice before calling this.
-    async fn release_number(&self, id: &ProviderNumberId) -> Result<(), ProviderError>;
+    ///
+    /// Takes the number as well as the id: the id an ORDER returns is not always the id the
+    /// line is held under, and deleting the wrong one reads as "already gone".
+    async fn release_number(&self, id: &ProviderNumberId, e164: &str) -> Result<(), ProviderError>;
 
     /// Where the provider thinks a number is, for the reconcile sweep to compare against
     /// what we think.

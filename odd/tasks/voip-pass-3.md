@@ -29,7 +29,7 @@ then 0.25.0 / 1.72.0 for T10-T12. Runner: `cargo test`, vitest, `astro check`, P
 - [x] T7 (S7) operator audio in the dashboard; phone rooms are members-only and the call pays
 - [x] T8 (S8) consent evidence: keypress time, delay, stop latency (migration 080)
 - [x] T9 (S6) analytics: one activity set, localized labels, test calls (migration 081)
-- [ ] T10 (S9) numbers
+- [x] T10 (S9) numbers: limits and documents before buying, type kept, release by number, no dead `ordering` (migration 082)
 - [ ] T11 (S9) inbound without forward
 - [ ] T12 (S10) profit report, version stamp
 
@@ -58,3 +58,5 @@ All units run inline: they share `voip/webhook.rs`, `voip/routes.rs` and the das
 - Age and terms consent is still required to speak in a room; the dialer now asks for it in place instead of failing.
 - T8: `consent_stop_ms` is our request to stop the prompt until Telnyx acknowledged it. The audible stop at the far end can only be
   confirmed by the person listening.
+- T10: porting is NOT built; the page says so. Release now looks the line up by its number, because an order's id is not the line's id.
+  Not proven against Telnyx: no purchase or release was made.

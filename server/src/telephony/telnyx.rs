@@ -336,6 +336,29 @@ fn recording_for_leg(rows: &[Value], leg: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// `features: [{"name": "sms"}, …]` on an available number, as plain names.
+fn feature_names(item: &Value) -> Vec<String> {
+    item.get("features")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|f| f.get("name").and_then(Value::as_str).or_else(|| f.as_str()))
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+/// The id `e164` is held under, from `GET /v2/phone_numbers`. Matched here whatever the
+/// filter did: releasing somebody else's line cannot be undone.
+fn held_number_id(body: &Value, e164: &str) -> Option<String> {
+    body.get("data")?
+        .as_array()?
+        .iter()
+        .find(|n| n.get("phone_number").and_then(Value::as_str) == Some(e164))?
+        .get("id")?
+        .as_str()
+        .map(str::to_string)
+}
+
 /// Pick a download URL out of a `GET /v2/recordings/{id}` response's `data` object.
 ///
 /// mp3 is preferred over wav purely for size — both are equally valid per the schema.
@@ -1850,6 +1873,7 @@ impl TelephonyProvider for TelnyxProvider {
                     setup_cost: setup,
                     currency,
                     regulatory_requirement: requirement,
+                    features: feature_names(item),
                 })
             })
             .collect())
@@ -1911,10 +1935,22 @@ impl TelephonyProvider for TelnyxProvider {
         })
     }
 
-    async fn release_number(&self, id: &ProviderNumberId) -> Result<(), ProviderError> {
-        // A number the carrier no longer has is already released; 404 is success, the same
-        // treatment `hangup` gives a call that has already ended.
-        self.delete_ok_if_missing(&format!("/v2/phone_numbers/{}", id.as_str()))
+    async fn release_number(&self, id: &ProviderNumberId, e164: &str) -> Result<(), ProviderError> {
+        // Look the line up by its number first. The id we stored comes from the ORDER, and an
+        // order's phone number is its own resource: deleting that id answers 404, which used
+        // to be read as "already released" while the carrier went on charging for the line.
+        let q = [("filter[phone_number]".to_string(), e164.to_string())];
+        let held = self
+            .get_json("/v2/phone_numbers", &q)
+            .await?
+            .and_then(|body| held_number_id(&body, e164));
+        // Not held under that number: try the stored id. A 404 there too means it is gone,
+        // the same treatment `hangup` gives a call that has already ended.
+        let target = held.as_deref().unwrap_or(id.as_str());
+        if target.is_empty() {
+            return Ok(());
+        }
+        self.delete_ok_if_missing(&format!("/v2/phone_numbers/{target}"))
             .await
     }
 
@@ -2382,6 +2418,27 @@ mod tests {
             assert!(cdr_for_leg(&json!({ "data": [bad] }), &leg).is_err());
         }
         assert!(cdr_for_leg(&json!({}), &leg).is_err());
+    }
+
+    #[test]
+    fn a_line_is_released_by_its_number_and_never_somebody_elses() {
+        let body = json!({ "data": [
+            { "id": "other", "phone_number": "+390299999999" },
+            { "id": "held", "phone_number": "+390211111111" },
+        ]});
+        assert_eq!(
+            held_number_id(&body, "+390211111111").as_deref(),
+            Some("held")
+        );
+        assert_eq!(held_number_id(&body, "+390200000000"), None);
+        assert_eq!(held_number_id(&json!({}), "+390211111111"), None);
+        assert_eq!(
+            feature_names(&json!({ "features": [{ "name": "voice" }, { "name": "SMS" }] })),
+            vec!["voice", "sms"]
+        );
+        assert!(feature_names(&json!({})).is_empty());
+        assert_eq!(NumberStatus::parse("success"), NumberStatus::Active);
+        assert_eq!(NumberStatus::parse("failure"), NumberStatus::Failed);
     }
 
     #[test]

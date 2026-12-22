@@ -1413,3 +1413,53 @@ async fn an_owner_can_give_a_number_back() {
     }
     assert_eq!(rows, 1, "expected exactly one audit row for the release");
 }
+
+/// What is about to be bought is said before it is, and bought as what it was shown as.
+#[tokio::test]
+async fn a_search_names_the_paperwork_and_the_type_survives_the_purchase() {
+    let srv = skip_without_db!(setup().await);
+    let http = Client::new();
+    let (owner, jwt) = user(&srv, "Owner").await;
+    let org_id = org(&srv, owner, 1_000_000).await;
+    let found: Value = http
+        .get(numbers_url(
+            &srv,
+            org_id,
+            "/search?country=IT&kind=toll_free&limit=1",
+        ))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        found["required_documents"]
+            .as_array()
+            .is_some_and(|d| !d.is_empty()),
+        "{found}"
+    );
+    let offer = &found["offers"][0];
+    assert_eq!(offer["sms"], false, "{offer}");
+    assert_eq!(offer["emergency"], true);
+
+    let r = http
+        .post(numbers_url(&srv, org_id, ""))
+        .bearer_auth(&jwt)
+        .json(&json!({
+            "e164": offer["e164"], "country": "IT", "kind": offer["kind"],
+            "purchase_key": Uuid::new_v4().to_string(),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let kind: Option<String> =
+        sqlx::query_scalar("SELECT number_kind FROM voip_numbers WHERE org_id = $1")
+            .bind(org_id)
+            .fetch_one(&srv.pool)
+            .await
+            .unwrap();
+    assert_eq!(kind.as_deref(), Some("toll_free"));
+}

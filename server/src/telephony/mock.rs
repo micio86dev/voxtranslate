@@ -669,6 +669,7 @@ impl TelephonyProvider for MockTelephonyProvider {
                 // is exercised rather than only described.
                 regulatory_requirement: (i == 1)
                     .then(|| "A local address in this country is required.".to_string()),
+                features: vec!["voice".into(), "emergency".into()],
             })
             .collect())
     }
@@ -717,7 +718,11 @@ impl TelephonyProvider for MockTelephonyProvider {
         Ok(bought)
     }
 
-    async fn release_number(&self, id: &ProviderNumberId) -> Result<(), ProviderError> {
+    async fn release_number(
+        &self,
+        id: &ProviderNumberId,
+        _e164: &str,
+    ) -> Result<(), ProviderError> {
         let mut st = self.lock();
         st.sold
             .retain(|_, n| n.provider_number_id.as_str() != id.as_str());
