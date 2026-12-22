@@ -767,8 +767,9 @@ pub async fn enqueue_ai_analysis(
     // `ended_at` on the SESSION, not the call: the call ends when the carrier says so, the
     // transcript ends when the room does. Waiting for the later of the two is what stops
     // this summarising half a conversation.
-    let rows: Vec<(Uuid, Uuid, Option<Uuid>, String)> = sqlx::query_as(
-        "SELECT c.id, c.session_id, c.user_id, c.source_language
+    let rows: Vec<(Uuid, Uuid, Option<Uuid>, String, bool, bool)> = sqlx::query_as(
+        "SELECT c.id, c.session_id, c.user_id, c.source_language,
+                c.ai_summary_requested, c.ai_sentiment_requested
          FROM voip_calls c
          JOIN call_sessions s ON s.id = c.session_id
          WHERE c.ai_analysis_requested
@@ -785,7 +786,7 @@ pub async fn enqueue_ai_analysis(
     .await?;
 
     let mut enqueued = 0usize;
-    for (call_id, session_id, user_id, lang) in rows {
+    for (call_id, session_id, user_id, lang, want_summary, want_sentiment) in rows {
         // No account means nobody to charge and nobody to deliver it to. Stamped anyway so
         // the sweep stops reconsidering a row it can never act on.
         let Some(user_id) = user_id else {
@@ -815,7 +816,15 @@ pub async fn enqueue_ai_analysis(
         // until the process stops crashing.
         mark_ai_enqueued(pool, call_id).await?;
 
-        match crate::ai::jobs::claim(pool, session_id, user_id, "report", &params_key).await {
+        // Only the half that was asked for. The checkbox used to be one switch and ran both;
+        // now a summary alone is a summary alone, and nothing is charged for a sentiment read
+        // nobody opted into.
+        let report_claim = if want_summary {
+            crate::ai::jobs::claim(pool, session_id, user_id, "report", &params_key).await
+        } else {
+            Ok(crate::ai::jobs::Claim::AlreadyRunning(Uuid::nil()))
+        };
+        match report_claim {
             Ok(crate::ai::jobs::Claim::Owned(job_id)) => {
                 let st = state.clone();
                 let p = pool.clone();
@@ -851,7 +860,12 @@ pub async fn enqueue_ai_analysis(
         //
         // TEXT-ONLY (AI Act, docs/ai-act-realtime-audio-exemption.md): this export is the
         // transcript's text, the very same shape the report job just read — never audio.
-        match svc.export(session_id).await {
+        let sentiment_source = if want_sentiment {
+            svc.export(session_id).await
+        } else {
+            Ok(None)
+        };
+        match sentiment_source {
             Ok(Some(sentiment_export)) if !sentiment_export.events.is_empty() => {
                 // Same cache-then-charge contract `sentiment_generate` enforces: a call
                 // whose sentiment was already produced (e.g. requested manually before

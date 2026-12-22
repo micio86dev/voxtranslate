@@ -113,6 +113,11 @@ pub struct DialOptions {
     pub record: bool,
     pub transcribe: bool,
     pub ai_analysis: bool,
+    /// The two halves of `ai_analysis`, chosen separately: a summary does not imply a
+    /// sentiment read. Only the org's spend and the sweep tell them apart; the spoken
+    /// disclosure still names one "AI analysis" (`consent::CaptureIntent`).
+    pub ai_summary: bool,
+    pub ai_sentiment: bool,
     /// Minutes to size the credit hold against. Clamped to the org's maximum duration —
     /// holding more than the call can possibly cost is just money the org cannot spend
     /// elsewhere.
@@ -135,6 +140,8 @@ struct OrgSettingsRow {
     recording_enabled: bool,
     transcription_enabled: bool,
     ai_analysis_enabled: bool,
+    ai_summary_enabled: bool,
+    ai_sentiment_enabled: bool,
     max_call_minutes: i32,
     max_concurrent_per_user: i32,
     max_concurrent_per_org: i32,
@@ -153,7 +160,11 @@ pub struct OrgSettings {
     pub consent_refused_action: RefusedAction,
     pub recording_enabled: bool,
     pub transcription_enabled: bool,
+    /// Summary OR sentiment: the old single switch, kept as the OR so nothing that reads it
+    /// has to change.
     pub ai_analysis_enabled: bool,
+    pub ai_summary_enabled: bool,
+    pub ai_sentiment_enabled: bool,
     pub max_call_minutes: i32,
     pub default_engine_id: Option<String>,
     pub require_project: bool,
@@ -189,6 +200,8 @@ impl OrgSettings {
             recording_enabled: false,
             transcription_enabled: false,
             ai_analysis_enabled: false,
+            ai_summary_enabled: false,
+            ai_sentiment_enabled: false,
             max_call_minutes: 60,
             default_engine_id: None,
             require_project: false,
@@ -201,7 +214,8 @@ pub async fn load_org_settings(pool: &Pool, org_id: Uuid) -> Result<OrgSettings,
     let row: Option<OrgSettingsRow> = sqlx::query_as(
         "SELECT enabled, allowed_countries, blocked_countries, allow_international,
                 home_country, consent_policy, consent_refused_action, recording_enabled,
-                transcription_enabled, ai_analysis_enabled, max_call_minutes,
+                transcription_enabled, ai_analysis_enabled, ai_summary_enabled,
+                ai_sentiment_enabled, max_call_minutes,
                 max_concurrent_per_user, max_concurrent_per_org,
                 monthly_spend_limit_credits, default_engine_id, require_project
          FROM voip_org_settings WHERE org_id = $1",
@@ -212,26 +226,34 @@ pub async fn load_org_settings(pool: &Pool, org_id: Uuid) -> Result<OrgSettings,
 
     Ok(match row {
         None => OrgSettings::default_for_new_org(),
-        Some(r) => OrgSettings {
-            policy: OrgPolicy {
-                enabled: r.enabled,
-                allowed_countries: r.allowed_countries,
-                blocked_countries: r.blocked_countries,
-                allow_international: r.allow_international,
-                max_concurrent_per_user: r.max_concurrent_per_user,
-                max_concurrent_per_org: r.max_concurrent_per_org,
-                monthly_spend_limit_credits: r.monthly_spend_limit_credits,
-            },
-            home_country: r.home_country,
-            consent_policy: ConsentPolicy::parse(&r.consent_policy),
-            consent_refused_action: RefusedAction::parse(&r.consent_refused_action),
-            recording_enabled: r.recording_enabled,
-            transcription_enabled: r.transcription_enabled,
-            ai_analysis_enabled: r.ai_analysis_enabled,
-            max_call_minutes: r.max_call_minutes,
-            default_engine_id: r.default_engine_id,
-            require_project: r.require_project,
-        },
+        Some(r) => {
+            // A row written before the split (or by anything that still sets only the old
+            // switch) means both halves, exactly as it did then.
+            let legacy_on =
+                r.ai_analysis_enabled && !r.ai_summary_enabled && !r.ai_sentiment_enabled;
+            OrgSettings {
+                policy: OrgPolicy {
+                    enabled: r.enabled,
+                    allowed_countries: r.allowed_countries,
+                    blocked_countries: r.blocked_countries,
+                    allow_international: r.allow_international,
+                    max_concurrent_per_user: r.max_concurrent_per_user,
+                    max_concurrent_per_org: r.max_concurrent_per_org,
+                    monthly_spend_limit_credits: r.monthly_spend_limit_credits,
+                },
+                home_country: r.home_country,
+                consent_policy: ConsentPolicy::parse(&r.consent_policy),
+                consent_refused_action: RefusedAction::parse(&r.consent_refused_action),
+                recording_enabled: r.recording_enabled,
+                transcription_enabled: r.transcription_enabled,
+                ai_analysis_enabled: legacy_on || r.ai_summary_enabled || r.ai_sentiment_enabled,
+                ai_summary_enabled: r.ai_summary_enabled || legacy_on,
+                ai_sentiment_enabled: r.ai_sentiment_enabled || legacy_on,
+                max_call_minutes: r.max_call_minutes,
+                default_engine_id: r.default_engine_id,
+                require_project: r.require_project,
+            }
+        }
     })
 }
 
@@ -566,7 +588,8 @@ pub fn capture_intent(cfg: &VoipConfig, org: &OrgSettings, opts: &DialOptions) -
     CaptureIntent {
         recording: opts.record && org.recording_enabled && cfg.recording_enabled,
         transcription: opts.transcribe && org.transcription_enabled && cfg.transcription_enabled,
-        ai_analysis: opts.ai_analysis && org.ai_analysis_enabled,
+        ai_analysis: (opts.ai_summary && org.ai_summary_enabled)
+            || (opts.ai_sentiment && org.ai_sentiment_enabled),
     }
     .normalised()
 }
@@ -603,7 +626,13 @@ pub fn capture_reasons(cfg: &VoipConfig, org: &OrgSettings, opts: &DialOptions) 
         org.transcription_enabled,
         cfg.transcription_enabled,
     );
-    let ai_analysis = match why(opts.ai_analysis, org.ai_analysis_enabled, true) {
+    // Asked for = either half asked for; permitted = the SAME half is also permitted by the
+    // org. Mirrors `capture_intent`, so the reason can never say "happening" about an
+    // analysis the intent just dropped (sentiment requested, only summary allowed).
+    let asked = opts.ai_summary || opts.ai_sentiment;
+    let permitted = (opts.ai_summary && org.ai_summary_enabled)
+        || (opts.ai_sentiment && org.ai_sentiment_enabled);
+    let ai_analysis = match why(asked, permitted || !asked, true) {
         // Asked for and allowed, but there is nothing to analyse without a transcript.
         None if transcription.is_some() => Some("needs_transcript"),
         other => other,
@@ -857,9 +886,10 @@ pub async fn dial(
              status, consent_policy, consent_status, estimated_cost_usd,
              quoted_price_per_min, recording_status, transcription_status,
              ai_analysis_requested, attempt_key, quote_snapshot,
-             recording_reason, transcription_reason, ai_analysis_reason)
+             recording_reason, transcription_reason, ai_analysis_reason,
+             ai_summary_requested, ai_sentiment_requested)
          VALUES ($1, $2, $3, $4, $22, $5, $6, 'outbound', $7, $8, $9, $10, $11, $12, $13, $14,
-                 'created', $15, $16, $17, $18, $19, $20, $21, $23, $24, $25, $26, $27)
+                 'created', $15, $16, $17, $18, $19, $20, $21, $23, $24, $25, $26, $27, $28, $29)
          ON CONFLICT (org_id, attempt_key) WHERE attempt_key IS NOT NULL DO NOTHING
          RETURNING id",
     )
@@ -892,6 +922,10 @@ pub async fn dial(
     .bind(reasons.recording)
     .bind(reasons.transcription)
     .bind(reasons.ai_analysis)
+    // Which half of the analysis this call will run. Each needs its own opt-in AND the
+    // org's, and neither exists without a transcript (`intent.ai_analysis` already says so).
+    .bind(intent.ai_analysis && opts.ai_summary && world.org.ai_summary_enabled)
+    .bind(intent.ai_analysis && opts.ai_sentiment && world.org.ai_sentiment_enabled)
     .fetch_optional(&mut *tx)
     .await?;
     // `None` = a concurrent request with the same attempt key inserted first and the unique
@@ -1601,6 +1635,8 @@ mod tests {
             record: false,
             transcribe: false,
             ai_analysis: false,
+            ai_summary: false,
+            ai_sentiment: false,
             estimated_minutes: 10,
             attempt_key: None,
         };
@@ -1615,6 +1651,8 @@ mod tests {
         opts.record = true;
         opts.transcribe = true;
         opts.ai_analysis = true;
+        opts.ai_summary = true;
+        opts.ai_sentiment = true;
         org.recording_enabled = false;
         org.transcription_enabled = false;
         org.ai_analysis_enabled = false;
@@ -1627,6 +1665,8 @@ mod tests {
         org.recording_enabled = true;
         org.transcription_enabled = true;
         org.ai_analysis_enabled = true;
+        org.ai_summary_enabled = true;
+        org.ai_sentiment_enabled = true;
         c.recording_enabled = false;
         c.transcription_enabled = false;
         let r = capture_reasons(&c, &org, &opts);
@@ -1639,6 +1679,36 @@ mod tests {
         c.recording_enabled = true;
         c.transcription_enabled = true;
         assert_eq!(capture_reasons(&c, &org, &opts), CaptureReasons::default());
+    }
+
+    #[test]
+    fn a_half_the_org_does_not_allow_is_reported_off_not_happening() {
+        let c = cfg();
+        let mut org = OrgSettings::default_for_new_org();
+        org.transcription_enabled = true;
+        org.ai_analysis_enabled = true;
+        org.ai_summary_enabled = true; // sentiment stays off
+        let opts = DialOptions {
+            destination: "+393201234567".into(),
+            source_language: "it".into(),
+            target_language: "en".into(),
+            engine_id: "standard".into(),
+            project_id: None,
+            caller_id: None,
+            record: false,
+            transcribe: true,
+            ai_analysis: true,
+            ai_summary: false,
+            ai_sentiment: true, // asked for the half the org has not allowed
+            estimated_minutes: 10,
+            attempt_key: None,
+        };
+        assert!(!capture_intent(&c, &org, &opts).ai_analysis);
+        assert_eq!(
+            capture_reasons(&c, &org, &opts).ai_analysis,
+            Some("org_disabled"),
+            "the reason must agree with the intent"
+        );
     }
 
     #[test]
@@ -1655,6 +1725,8 @@ mod tests {
             record: true,
             transcribe: true,
             ai_analysis: true,
+            ai_summary: true,
+            ai_sentiment: true,
             estimated_minutes: 10,
             attempt_key: None,
         };
@@ -1667,6 +1739,8 @@ mod tests {
         org.recording_enabled = true;
         org.transcription_enabled = true;
         org.ai_analysis_enabled = true;
+        org.ai_summary_enabled = true;
+        org.ai_sentiment_enabled = true;
         c.recording_enabled = false;
         let i = capture_intent(&c, &org, &opts);
         assert!(!i.recording, "the deployment switch wins");
@@ -1683,6 +1757,8 @@ mod tests {
             record: false,
             transcribe: false,
             ai_analysis: false,
+            ai_summary: false,
+            ai_sentiment: false,
             ..opts.clone()
         };
         let i = capture_intent(&c, &org, &quiet);
@@ -1700,6 +1776,8 @@ mod tests {
             recording_enabled: true,
             transcription_enabled: false,
             ai_analysis_enabled: true,
+            ai_summary_enabled: true,
+            ai_sentiment_enabled: true,
             ..OrgSettings::default_for_new_org()
         };
         let opts = DialOptions {
@@ -1712,6 +1790,8 @@ mod tests {
             record: true,
             transcribe: true,
             ai_analysis: true,
+            ai_summary: true,
+            ai_sentiment: true,
             estimated_minutes: 10,
             attempt_key: None,
         };

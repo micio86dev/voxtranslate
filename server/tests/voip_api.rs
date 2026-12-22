@@ -1122,6 +1122,61 @@ async fn reading_settings_is_a_member_action_and_changing_them_is_an_admin_one()
 }
 
 #[tokio::test]
+async fn summary_and_sentiment_are_two_choices_and_the_old_switch_still_means_both() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    let url = format!(
+        "{}/api/business/organizations/{org}/voip/settings",
+        base(&srv)
+    );
+    let put = |body: Value| {
+        let (url, jwt) = (url.clone(), jwt.clone());
+        async move {
+            let res = client()
+                .put(&url)
+                .bearer_auth(&jwt)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let got: Value = client()
+                .get(&url)
+                .bearer_auth(&jwt)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            got
+        }
+    };
+
+    // Summary alone: sentiment stays off, and the combined flag follows the OR.
+    let got = put(json!({"enabled": true, "transcription_enabled": true,
+                         "ai_summary_enabled": true, "ai_sentiment_enabled": false}))
+    .await;
+    assert_eq!(got["ai_summary_enabled"], json!(true), "{got}");
+    assert_eq!(got["ai_sentiment_enabled"], json!(false), "{got}");
+    assert_eq!(got["ai_analysis_enabled"], json!(true), "{got}");
+
+    // A client that only knows the old switch still gets both halves.
+    let got = put(json!({"enabled": true, "transcription_enabled": true,
+                         "ai_analysis_enabled": true}))
+    .await;
+    assert_eq!(got["ai_summary_enabled"], json!(true), "{got}");
+    assert_eq!(got["ai_sentiment_enabled"], json!(true), "{got}");
+
+    // Both off is off.
+    let got = put(json!({"enabled": true, "ai_summary_enabled": false,
+                         "ai_sentiment_enabled": false}))
+    .await;
+    assert_eq!(got["ai_analysis_enabled"], json!(false), "{got}");
+}
+
+#[tokio::test]
 async fn an_org_with_no_settings_row_reads_as_ready_to_dial() {
     let srv = srv!();
     let (owner, jwt) = user(&srv).await;

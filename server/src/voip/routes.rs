@@ -290,6 +290,12 @@ pub struct QuoteBody {
     transcribe: bool,
     #[serde(default)]
     ai_analysis: bool,
+    /// Each half on its own. Absent = follow `ai_analysis`, so an older client that only
+    /// knows the single switch keeps getting exactly what it asked for.
+    #[serde(default)]
+    ai_summary: Option<bool>,
+    #[serde(default)]
+    ai_sentiment: Option<bool>,
     #[serde(default)]
     estimated_minutes: Option<i32>,
 }
@@ -350,7 +356,11 @@ pub async fn quote(
         caller_id: None,
         record: body.record,
         transcribe: body.transcribe,
-        ai_analysis: body.ai_analysis,
+        ai_analysis: body.ai_analysis
+            || body.ai_summary == Some(true)
+            || body.ai_sentiment == Some(true),
+        ai_summary: body.ai_summary.unwrap_or(body.ai_analysis),
+        ai_sentiment: body.ai_sentiment.unwrap_or(body.ai_analysis),
         estimated_minutes: body.estimated_minutes.unwrap_or(10),
         // A quote never dials, so it never needs the key.
         attempt_key: None,
@@ -594,6 +604,8 @@ pub async fn diagnostics(
                 record: false,
                 transcribe: false,
                 ai_analysis: false,
+                ai_summary: false,
+                ai_sentiment: false,
                 estimated_minutes: 10,
                 attempt_key: None,
             };
@@ -772,6 +784,12 @@ pub struct DialBody {
     transcribe: bool,
     #[serde(default)]
     ai_analysis: bool,
+    /// Each half on its own. Absent = follow `ai_analysis`, so an older client that only
+    /// knows the single switch keeps getting exactly what it asked for.
+    #[serde(default)]
+    ai_summary: Option<bool>,
+    #[serde(default)]
+    ai_sentiment: Option<bool>,
     #[serde(default)]
     estimated_minutes: Option<i32>,
     /// One key per click of "Call"; a repeat returns the existing call. 8-100 printable
@@ -846,7 +864,11 @@ pub async fn dial(
         caller_id: Some(caller_id.as_str().to_string()),
         record: body.record,
         transcribe: body.transcribe,
-        ai_analysis: body.ai_analysis,
+        ai_analysis: body.ai_analysis
+            || body.ai_summary == Some(true)
+            || body.ai_sentiment == Some(true),
+        ai_summary: body.ai_summary.unwrap_or(body.ai_analysis),
+        ai_sentiment: body.ai_sentiment.unwrap_or(body.ai_analysis),
         estimated_minutes: body.estimated_minutes.unwrap_or(10),
         attempt_key: body.attempt_key.clone(),
     };
@@ -1820,6 +1842,8 @@ pub async fn get_settings(
         "recording_enabled": s.recording_enabled,
         "transcription_enabled": s.transcription_enabled,
         "ai_analysis_enabled": s.ai_analysis_enabled,
+        "ai_summary_enabled": s.ai_summary_enabled,
+        "ai_sentiment_enabled": s.ai_sentiment_enabled,
         "max_call_minutes": s.max_call_minutes,
         "max_concurrent_per_user": s.policy.max_concurrent_per_user,
         "max_concurrent_per_org": s.policy.max_concurrent_per_org,
@@ -1873,6 +1897,12 @@ pub struct SettingsBody {
     transcription_enabled: bool,
     #[serde(default)]
     ai_analysis_enabled: bool,
+    /// The two halves, separately. Both absent = the old single switch decides both, so a
+    /// client that predates the split behaves exactly as before.
+    #[serde(default)]
+    ai_summary_enabled: Option<bool>,
+    #[serde(default)]
+    ai_sentiment_enabled: Option<bool>,
     #[serde(default)]
     max_call_minutes: Option<i32>,
     #[serde(default)]
@@ -1969,16 +1999,21 @@ pub async fn put_settings(
         return Err(refuse(StatusCode::BAD_REQUEST, "bad_retention"));
     }
 
+    let summary_on = body.ai_summary_enabled.unwrap_or(body.ai_analysis_enabled);
+    let sentiment_on = body
+        .ai_sentiment_enabled
+        .unwrap_or(body.ai_analysis_enabled);
+
     sqlx::query(
         "INSERT INTO voip_org_settings
             (org_id, enabled, home_country, allowed_countries, blocked_countries,
              allow_international, consent_policy, consent_refused_action, recording_enabled,
              transcription_enabled, ai_analysis_enabled, max_call_minutes,
              max_concurrent_per_user, max_concurrent_per_org, default_engine_id,
-             require_project, recording_retention_days)
+             require_project, recording_retention_days, ai_summary_enabled, ai_sentiment_enabled)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,
                  COALESCE($12, 60), COALESCE($13, 2), COALESCE($14, 10), $15, $16,
-                 COALESCE($17, 90))
+                 COALESCE($17, 90), $18, $19)
          ON CONFLICT (org_id) DO UPDATE SET
             enabled = EXCLUDED.enabled,
             home_country = EXCLUDED.home_country,
@@ -1990,6 +2025,8 @@ pub async fn put_settings(
             recording_enabled = EXCLUDED.recording_enabled,
             transcription_enabled = EXCLUDED.transcription_enabled,
             ai_analysis_enabled = EXCLUDED.ai_analysis_enabled,
+            ai_summary_enabled = EXCLUDED.ai_summary_enabled,
+            ai_sentiment_enabled = EXCLUDED.ai_sentiment_enabled,
             max_call_minutes = EXCLUDED.max_call_minutes,
             max_concurrent_per_user = EXCLUDED.max_concurrent_per_user,
             max_concurrent_per_org = EXCLUDED.max_concurrent_per_org,
@@ -2015,13 +2052,15 @@ pub async fn put_settings(
     )
     .bind(body.recording_enabled)
     .bind(body.transcription_enabled)
-    .bind(body.ai_analysis_enabled)
+    .bind(summary_on || sentiment_on)
     .bind(body.max_call_minutes)
     .bind(body.max_concurrent_per_user)
     .bind(body.max_concurrent_per_org)
     .bind(body.default_engine_id.as_deref())
     .bind(body.require_project)
     .bind(body.recording_retention_days)
+    .bind(summary_on)
+    .bind(sentiment_on)
     .execute(pool)
     .await
     .map_err(db_err)?;
