@@ -24,7 +24,7 @@ then 0.25.0 / 1.72.0 for T10-T12. Runner: `cargo test`, vitest, `astro check`, P
 - [x] T2 (S2) AI analysis always reaches a terminal state, per half (migration 078)
 - [x] T3 (S3) recording availability before the call, recovery after it, transcript rebuilt from the recording
 - [x] T4 (S4) provider cost from Telnyx detail records, learned rates, destination margin alert (migration 079)
-- [ ] T5 (S5) one price breakdown everywhere, margin guardrail
+- [x] T5 (S5) one price breakdown everywhere, margin guardrail per destination
 - [ ] T6 (S6) remove Enhanced from phone surfaces
 - [ ] T7 (S7) operator audio in the dashboard
 - [ ] T8 (S8) consent evidence
@@ -50,3 +50,5 @@ All units run inline: they share `voip/webhook.rs`, `voip/routes.rs` and the das
   a lost delivery notice is recovered by listing recordings and matching `call_control_id`. Not provable without a real call.
 - T4: `fetch_cdr` is written against the shape production logged on 22 Dec 2026 (`sip-trunking` records). Voice API, streaming and
   recording live under other record types: probed by name only, priced from configuration until their shape is seen.
+- T5: the 22 Dec figures were consistent; the words were not. "Destination" is what the customer pays (0.0211 x 1.375 = 0.0290), the
+  37.5% markup covers the whole call. Pinned by `the_production_quote_reconciles_line_by_line`.

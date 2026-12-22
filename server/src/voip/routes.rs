@@ -490,14 +490,7 @@ pub async fn quote(
         // the carrier's destination rate, the stale-deck safety margin, and the remainder
         // (media, recording, storage, rounding). Shown by the dialer so the number the
         // customer is quoted is explainable rather than just asserted.
-        "breakdown": bd.as_ref().map(|b| json!({
-            "translation": b.translation,
-            "destination": b.destination,
-            "stale_margin": b.stale_margin,
-            "other": b.other,
-            "total": b.total,
-            "markup_percent": b.markup_percent,
-        })),
+        "breakdown": bd.as_ref().map(|b| b.lines()),
         // Numbers the caller may present, the org's default first. `source` tells the UI
         // whether it is the org's own or the deployment's shared line.
         "caller_id_options": caller_id_options,
@@ -658,13 +651,7 @@ pub async fn diagnostics(
                         "estimated_minutes": qt.estimated_minutes,
                         "markup_amount": bd.as_ref().map(|b| b.markup_amount),
                         "markup_percent": bd.as_ref().map(|b| b.markup_percent),
-                        "breakdown": bd.as_ref().map(|b| json!({
-                            "translation": b.translation,
-                            "destination": b.destination,
-                            "stale_margin": b.stale_margin,
-                            "other": b.other,
-                            "total": b.total,
-                        })),
+                        "breakdown": bd.as_ref().map(|b| b.lines()),
                     })
                 }
                 Err(e) => json!({"ok": false, "refusal": format!("{e:?}")}),

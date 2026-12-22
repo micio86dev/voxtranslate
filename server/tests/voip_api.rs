@@ -2192,6 +2192,7 @@ async fn the_quote_breakdown_adds_up_to_the_per_minute_price() {
     let sum = dec(&b["translation"])
         + dec(&b["destination"])
         + dec(&b["stale_margin"])
+        + dec(&b["recording"])
         + dec(&b["other"]);
     assert_eq!(
         sum,
@@ -2249,8 +2250,73 @@ async fn diagnostics_show_the_raw_rate_the_markup_and_the_exact_caller_id() {
     let sum = dec(&b["translation"])
         + dec(&b["destination"])
         + dec(&b["stale_margin"])
+        + dec(&b["recording"])
         + dec(&b["other"]);
     assert_eq!(sum, dec(&d["quote"]["price_per_minute"]));
+}
+
+#[tokio::test]
+async fn the_dialer_the_check_and_the_finished_call_tell_one_story_about_the_price() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing(&srv, org, &jwt, 5).await;
+    let voip = dial_url(&srv, org).trim_end_matches("/calls").to_string();
+    let to = "+393201234567";
+    let get = |url: String| {
+        let jwt = jwt.clone();
+        async move {
+            let v: Value = client()
+                .get(url)
+                .query(&[("to", to), ("engine_id", "standard")])
+                .bearer_auth(&jwt)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            v
+        }
+    };
+    let body = json!({"destination": to, "engine_id": "standard",
+                      "source_language": "es", "target_language": "it"});
+    let post = |url: String| {
+        let (jwt, body) = (jwt.clone(), body.clone());
+        async move {
+            let v: Value = client()
+                .post(url)
+                .bearer_auth(&jwt)
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            v
+        }
+    };
+    let quoted = post(format!("{voip}/quote")).await;
+    let checked = get(format!("{voip}/diagnostics")).await;
+    let placed = post(format!("{voip}/calls")).await;
+    let detail = get(format!(
+        "{voip}/calls/{}",
+        placed["call_id"].as_str().unwrap()
+    ))
+    .await;
+    assert!(quoted["breakdown"].is_object(), "{quoted}");
+    assert_eq!(quoted["breakdown"], checked["quote"]["breakdown"]);
+    assert_eq!(quoted["breakdown"], detail["quote_snapshot"]["breakdown"]);
+    assert_eq!(
+        dec(&quoted["price_per_minute"]),
+        dec(&detail["quoted_price_per_min"])
+    );
+    assert_eq!(
+        quoted["reserve_credits"],
+        checked["quote"]["reserve_credits"]
+    );
+    assert_eq!(quoted["reserve_credits"], detail["reserved_credits"]);
 }
 
 /// Re-running migration 075 rewrites EVERY organisation's stored Enhanced default, so it must
