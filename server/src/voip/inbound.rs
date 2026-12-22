@@ -698,9 +698,15 @@ pub async fn admit(
     //
     // `user_id` is None: nobody has picked up yet. It is filled in when somebody does,
     // which is also what makes a missed call a fact rather than an inference.
-    state
-        .voip_calls
-        .park_peer(peer, call_id, number.org_id, None, &engine_id, &language);
+    state.voip_calls.park_peer(
+        peer,
+        call_id,
+        number.org_id,
+        None,
+        &engine_id,
+        &language,
+        None,
+    );
     guard.disarm();
 
     // The leg is deliberately NOT answered here. An answered line stops ringing at the

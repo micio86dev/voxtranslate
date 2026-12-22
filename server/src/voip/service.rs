@@ -980,6 +980,7 @@ pub async fn dial(
         Some(user_id),
         &opts.engine_id,
         &opts.target_language,
+        Some(&opts.source_language),
     );
 
     // `client_state` is the call id: our own correlation id, echoed back on every webhook,

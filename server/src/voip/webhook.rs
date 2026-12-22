@@ -160,10 +160,6 @@ pub async fn apply(pool: &Pool, event: &ProviderEvent) -> Result<Ingest, sqlx::E
                      ended_at = COALESCE(ended_at, $4),
                      duration_seconds = COALESCE(duration_seconds, $5),
                      failure_reason = COALESCE(failure_reason, $6),
-                     -- A call that ended is no longer live-transcribing; left at live it
-                     -- read as still processing for ever on the detail page.
-                     transcription_status = CASE WHEN $8 AND transcription_status = 'live'
-                                                 THEN 'ready' ELSE transcription_status END,
                      updated_at = $7
                  WHERE id = $1",
             )
@@ -178,7 +174,6 @@ pub async fn apply(pool: &Pool, event: &ProviderEvent) -> Result<Ingest, sqlx::E
             .bind(duration)
             .bind(hangup_reason(&event.kind))
             .bind(now)
-            .bind(new_state.is_terminal())
             .execute(&mut *tx)
             .await?;
 
@@ -595,6 +590,13 @@ pub async fn run_sweep(state: crate::AppState, interval: std::time::Duration, ba
             Err(e) => tracing::error!(error = %e, "voip settlement sweep failed"),
         }
 
+        // Before the analysis passes: they read the state this one decides.
+        match settle_transcripts(pool, batch).await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(count = n, "settled phone transcripts"),
+            Err(e) => tracing::error!(error = %e, "voip transcript settle sweep failed"),
+        }
+
         match settle_ai_analysis_state(pool, batch).await {
             Ok(0) => {}
             Ok(n) => tracing::info!(count = n, "settled AI analysis states"),
@@ -704,8 +706,94 @@ pub async fn report_stuck_states_in(
 /// Most times an analysis is retried before it is reported as failed.
 const AI_MAX_ATTEMPTS: i32 = 3;
 
-/// How long after a call ends we keep waiting for a transcript before saying there is none.
-const AI_TRANSCRIPT_WAIT_MINS: i32 = 15;
+/// How long after a call ends we keep waiting for speech before saying there was none.
+///
+/// The last words leave the engine within seconds of the socket closing and are written in
+/// batches every few seconds; ninety covers a slow translation of the final sentence. It was
+/// fifteen minutes, during which the page claimed a transcript that did not exist.
+const TRANSCRIPT_WAIT_SECS: i32 = 90;
+
+/// How long after a call ends the words already stored are considered complete.
+const TRANSCRIPT_SETTLE_SECS: i32 = 20;
+
+/// Close the transcript of every finished call with what is TRUE of it.
+///
+/// The hangup used to flip `live` to `ready` on its own, without looking: a call whose audio
+/// never reached an engine read "available" and opened onto nothing. Now the hangup leaves
+/// the call at `live` — shown as processing — and this decides, from the rows that exist:
+///
+/// - speech stored, and the writer has had time to finish → `ready`;
+/// - nothing after [`TRANSCRIPT_WAIT_SECS`] → `failed`, `no_speech_captured`;
+/// - words that arrive later than that still win, so `failed` can become `ready`. The reverse
+///   only corrects a `ready` with nothing behind it.
+///
+/// It also closes the conversation's session. That normally happens when the last peer leaves
+/// the room in memory, which never happens when the phone leaves last or a deploy lands
+/// mid-call — and the analysis waits for exactly that stamp.
+pub async fn settle_transcripts(pool: &Pool, limit: i64) -> Result<usize, sqlx::Error> {
+    let limit = limit.clamp(1, 500);
+    let closed = sqlx::query(
+        "UPDATE call_sessions s SET ended_at = c.ended_at
+           FROM voip_calls c
+          WHERE c.session_id = s.id AND s.ended_at IS NULL
+            AND c.status IN ('completed', 'failed')
+            AND c.ended_at < now() - make_interval(secs => $1)",
+    )
+    .bind(TRANSCRIPT_WAIT_SECS as f64)
+    .execute(pool)
+    .await?
+    .rows_affected();
+
+    let ready = sqlx::query(
+        "UPDATE voip_calls c
+            SET transcription_status = 'ready', transcription_reason = NULL, updated_at = now()
+          WHERE c.id IN (
+                SELECT c2.id FROM voip_calls c2
+                 WHERE (c2.transcription_status = 'live'
+                        OR (c2.transcription_status = 'failed'
+                            AND c2.transcription_reason = 'no_speech_captured'))
+                   AND c2.status IN ('completed', 'failed')
+                   AND c2.ended_at < now() - make_interval(secs => $1)
+                   AND EXISTS (SELECT 1 FROM transcript_events te
+                                WHERE te.session_id = c2.session_id
+                                  AND te.event_type = 'speech')
+                 LIMIT $2)",
+    )
+    .bind(TRANSCRIPT_SETTLE_SECS as f64)
+    .bind(limit)
+    .execute(pool)
+    .await?
+    .rows_affected();
+
+    let empty = sqlx::query(
+        "UPDATE voip_calls c
+            SET transcription_status = 'failed', transcription_reason = 'no_speech_captured',
+                updated_at = now()
+          WHERE c.id IN (
+                SELECT c2.id FROM voip_calls c2
+                 WHERE c2.transcription_status IN ('live', 'ready')
+                   AND c2.transcription_reason IS NULL
+                   AND c2.status IN ('completed', 'failed')
+                   AND c2.ended_at < now() - make_interval(secs => $1)
+                   AND NOT EXISTS (SELECT 1 FROM transcript_events te
+                                    WHERE te.session_id = c2.session_id
+                                      AND te.event_type = 'speech')
+                 LIMIT $2)",
+    )
+    .bind(TRANSCRIPT_WAIT_SECS as f64)
+    .bind(limit)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if empty > 0 {
+        tracing::warn!(
+            code = "voip_transcript_empty",
+            count = empty,
+            "calls asked for a transcript and no speech was captured"
+        );
+    }
+    Ok((closed + ready + empty) as usize)
+}
 
 /// Give every requested analysis an honest end state, in three passes.
 ///
@@ -735,13 +823,13 @@ pub async fn settle_ai_analysis_state(pool: &Pool, limit: i64) -> Result<usize, 
                  WHERE c2.ai_analysis_requested AND c2.ai_analysis_enqueued_at IS NULL
                    AND c2.ai_analysis_error IS NULL
                    AND c2.status IN ('completed', 'failed')
-                   AND c2.ended_at < now() - make_interval(mins => $1)
+                   AND c2.ended_at < now() - make_interval(secs => $1)
                    AND NOT EXISTS (SELECT 1 FROM transcript_events te
                                     WHERE te.session_id = c2.session_id
                                       AND te.event_type = 'speech')
                  LIMIT $2)",
     )
-    .bind(AI_TRANSCRIPT_WAIT_MINS)
+    .bind(TRANSCRIPT_WAIT_SECS as f64)
     .bind(limit)
     .execute(pool)
     .await?
@@ -774,32 +862,6 @@ pub async fn settle_ai_analysis_state(pool: &Pool, limit: i64) -> Result<usize, 
     .await?
     .rows_affected();
     touched += retried as usize;
-
-    // A transcript that finished empty. `live → ready` happens at hangup whether or not a
-    // single line was written, so "ready" with nothing behind it read as a transcript that
-    // exists. Left alone until the room has closed (the writer can still be finishing), then
-    // named for what it is.
-    let empty = sqlx::query(
-        "UPDATE voip_calls c
-            SET transcription_status = 'failed', transcription_reason = 'no_speech_captured',
-                updated_at = now()
-          WHERE c.id IN (
-                SELECT c2.id FROM voip_calls c2
-                 WHERE c2.transcription_status = 'ready'
-                   AND c2.transcription_reason IS NULL
-                   AND c2.status IN ('completed', 'failed')
-                   AND c2.ended_at < now() - make_interval(mins => $1)
-                   AND NOT EXISTS (SELECT 1 FROM transcript_events te
-                                    WHERE te.session_id = c2.session_id
-                                      AND te.event_type = 'speech')
-                 LIMIT $2)",
-    )
-    .bind(AI_TRANSCRIPT_WAIT_MINS)
-    .bind(limit)
-    .execute(pool)
-    .await?
-    .rows_affected();
-    touched += empty as usize;
 
     // Final: a failure that will not be retried is written onto the call.
     let failed = sqlx::query(
@@ -1271,8 +1333,6 @@ pub async fn close_stuck_ending_calls(pool: &Pool, limit: i64) -> Result<Vec<Uui
                 SET status = 'completed', ended_at = COALESCE(ended_at, $2),
                     duration_seconds = COALESCE(duration_seconds, $3),
                     hangup_cause = COALESCE(hangup_cause, 'unreported'),
-                    transcription_status = CASE WHEN transcription_status = 'live'
-                                                THEN 'ready' ELSE transcription_status END,
                     updated_at = now()
               WHERE id = $1 AND status = 'ending'",
         )
@@ -1923,7 +1983,7 @@ mod tests {
             return;
         };
         // Too soon: a transcript may still be arriving.
-        finished_with_analysis(&f, 1).await;
+        finished_with_analysis(&f, 0).await;
         settle_ai_analysis_state(&f.pool, 200).await.unwrap();
         let e: Option<String> =
             sqlx::query_scalar("SELECT ai_analysis_error FROM voip_calls WHERE id = $1")
@@ -1934,6 +1994,7 @@ mod tests {
         assert_eq!(e, None);
 
         finished_with_analysis(&f, 30).await;
+        settle_transcripts(&f.pool, 500).await.unwrap();
         settle_ai_analysis_state(&f.pool, 200).await.unwrap();
         let (e, enq, ts, tr): (
             Option<String>,
@@ -2148,7 +2209,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_call_that_was_transcribing_live_is_ready_once_it_ends() {
+    async fn an_ended_call_is_ready_only_when_somebody_was_heard() {
         let Some(f) = setup(1000, "0.60").await else {
             eprintln!("skipping — no DATABASE_URL");
             return;
@@ -2184,7 +2245,35 @@ mod tests {
                 .fetch_one(&f.pool)
                 .await
                 .unwrap();
-        assert_eq!(ended, "ready");
+        // The hangup alone proves nothing about the words: still processing.
+        assert_eq!(ended, "live");
+
+        async fn state(f: &Fx) -> (String, Option<String>, bool) {
+            sqlx::query_as(
+                "SELECT c.transcription_status, c.transcription_reason, s.ended_at IS NOT NULL
+                   FROM voip_calls c JOIN call_sessions s ON s.id = c.session_id
+                  WHERE c.id = $1",
+            )
+            .bind(f.call)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap()
+        }
+        // Nobody was heard. It says so, and the session is closed though the phone left last.
+        sqlx::query("UPDATE voip_calls SET ended_at = now() - interval '3 minutes' WHERE id = $1")
+            .bind(f.call)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        settle_transcripts(&f.pool, 500).await.unwrap();
+        assert_eq!(
+            state(&f).await,
+            ("failed".into(), Some("no_speech_captured".into()), true)
+        );
+        // Words that were only slow to arrive still win.
+        with_speech(&f).await;
+        settle_transcripts(&f.pool, 500).await.unwrap();
+        assert_eq!(state(&f).await, ("ready".into(), None, true));
     }
 
     #[tokio::test]

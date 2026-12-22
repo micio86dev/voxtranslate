@@ -256,10 +256,17 @@ pub async fn get_transcript(
                 viewer_lang(pool, session_id, user.user_id, requested.as_deref()).await;
             let live = live_transcript(pool, session_id, &viewer_lang).await?;
             if live.segments.is_empty() {
-                Ok(
-                    Json(json!({ "status": status, "source": "live", "segments": [] }))
-                        .into_response(),
-                )
+                // A phone call keeps its transcript state on `voip_calls`; `transcript_status`
+                // is the recording pipeline's and stays 'none' for it. Answering with that
+                // made this page say "no transcript" while the call page said "available".
+                let (status, reason) = match phone_transcript_state(pool, session_id).await? {
+                    Some((s, why)) => (s, why),
+                    None => (status, None),
+                };
+                Ok(Json(json!({
+                    "status": status, "reason": reason, "source": "live", "segments": []
+                }))
+                .into_response())
             } else {
                 Ok(Json(json!({
                     "status": "ready",
@@ -275,6 +282,25 @@ pub async fn get_transcript(
             }
         }
     }
+}
+
+/// The transcript state of the phone call behind this session, if it is one, in the words
+/// this endpoint already uses (`live` on a finished call = still being written).
+async fn phone_transcript_state(
+    pool: &crate::db::Pool,
+    session_id: Uuid,
+) -> Result<Option<(String, Option<String>)>, Response> {
+    let row: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT transcription_status, transcription_reason FROM voip_calls WHERE session_id = $1",
+    )
+    .bind(session_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(db_err)?;
+    Ok(row.map(|(s, why)| {
+        let s = if s == "live" { "processing".into() } else { s };
+        (s, why)
+    }))
 }
 
 /// Query for `GET …/transcript`. `lang` is the language the reader wants the call in;
@@ -368,12 +394,23 @@ fn text_for_viewer(
         .to_string()
 }
 
+/// One line of a live transcript: what the reader sees, plus the words as spoken when those
+/// are in another language — a translated line alone cannot be checked against the call.
+#[derive(Serialize)]
+struct LiveSegment {
+    #[serde(flatten)]
+    line: Segment,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    original_text: Option<String>,
+    original_lang: String,
+}
+
 /// A transcript reconstructed from the realtime `transcript_events` of a call —
 /// the fallback when no cloud recording was made (so no diarized `transcripts`
 /// row exists). Only `speech` events become segments; chat is excluded.
 struct LiveTranscript {
     source_language: String,
-    segments: Vec<Segment>,
+    segments: Vec<LiveSegment>,
     duration_seconds: i32,
     word_count: i32,
 }
@@ -411,24 +448,29 @@ async fn live_transcript(
     .map_err(db_err)?
     .unwrap_or_else(|| "en".to_string());
 
-    let segments: Vec<Segment> = rows
+    let segments: Vec<LiveSegment> = rows
         .into_iter()
         .map(
             |(speaker_id, speaker_name, text, original_lang, translations, ts)| {
                 let start_ms = (ts - started_at).num_milliseconds().max(0);
-                Segment {
-                    speaker_id,
-                    speaker_name,
-                    text: text_for_viewer(&text, &original_lang, &translations, viewer_lang),
-                    start_ms,
-                    end_ms: start_ms,
+                let shown = text_for_viewer(&text, &original_lang, &translations, viewer_lang);
+                LiveSegment {
+                    original_text: (shown != text).then_some(text),
+                    original_lang,
+                    line: Segment {
+                        speaker_id,
+                        speaker_name,
+                        text: shown,
+                        start_ms,
+                        end_ms: start_ms,
+                    },
                 }
             },
         )
         .collect();
     let word_count: i32 = segments
         .iter()
-        .map(|s| s.text.split_whitespace().count() as i32)
+        .map(|s| s.line.text.split_whitespace().count() as i32)
         .sum();
     let duration_seconds = (ended_at.unwrap_or(started_at) - started_at)
         .num_seconds()

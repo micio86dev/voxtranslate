@@ -2196,6 +2196,7 @@ async fn handle_peer(socket: WebSocket, params: WsParams, state: AppState, clien
                                         speaker_user_id: billed_user,
                                         glossary: state.glossary.clone(),
                                         segmentation: None,
+                                        standing_target: None,
                                     };
                                     // ONE writer claim for the whole turn, cloned into
                                     // every engine below: Standard and the premium engines
@@ -2310,6 +2311,7 @@ async fn handle_peer(socket: WebSocket, params: WsParams, state: AppState, clien
                                     speaker_user_id: billed_user,
                                     glossary: state.glossary.clone(),
                                     segmentation: None,
+                                    standing_target: None,
                                 };
                                 // Shared by the first engine and any capacity fallback
                                 // that replaces it — the outgoing session releases the
@@ -2448,6 +2450,7 @@ async fn handle_peer(socket: WebSocket, params: WsParams, state: AppState, clien
                                         speaker_user_id: billed_user,
                                         glossary: state.glossary.clone(),
                                         segmentation: None,
+                                        standing_target: None,
                                     },
                                     &avatar_url,
                                     text,

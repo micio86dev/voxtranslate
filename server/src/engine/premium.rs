@@ -37,8 +37,8 @@ use crate::translator::Translator;
 use super::gemini::{self, GemSink, GemSource, GeminiEvent};
 use super::metadata::{EngineCapabilities, EngineMetadata};
 use super::{
-    reconcile_langs, PrimaryClaim, SessionDeps, SessionOutcome, TranscriptWriter,
-    TranslationEngine, GEMINI_ID,
+    reconcile_langs, with_standing_target, PrimaryClaim, SessionDeps, SessionOutcome,
+    TranscriptWriter, TranslationEngine, GEMINI_ID,
 };
 
 /// Capacity of the speaker's bounded audio channel (mirrors the other engines).
@@ -135,6 +135,7 @@ impl TranslationEngine for PremiumEngine {
         } else {
             deps.rooms.get_room_languages(&ctx.room, &ctx.speaker_id)
         };
+        targets = with_standing_target(targets, ctx.standing_target.as_deref());
         targets.retain(|l| l != &ctx.speaker_lang);
         tracing::info!(
             speaker = %ctx.speaker_id,
@@ -227,6 +228,7 @@ async fn run_session(
                 } else {
                     deps.rooms.get_room_languages(&ctx.room, &ctx.speaker_id)
                 };
+                want = with_standing_target(want, ctx.standing_target.as_deref());
                 want.retain(|l| l != &ctx.speaker_lang);
                 let active_keys: HashSet<String> = active.keys().cloned().collect();
                 let (to_drop, to_add) = reconcile_langs(&active_keys, &want);
@@ -276,6 +278,7 @@ fn spawn_lang_session(
         speaker_id: ctx.speaker_id.clone(),
         speaker_name: ctx.speaker_name.clone(),
         source_lang: ctx.speaker_lang.clone(),
+        standing_target: ctx.standing_target.clone(),
         session_id: ctx.session_id,
         speaker_user_id: ctx.speaker_user_id,
         listener_pays: deps.listener_pays,
@@ -513,6 +516,8 @@ struct SessionReader {
     speaker_id: String,
     speaker_name: String,
     source_lang: String,
+    /// See [`SpeakerCtx::standing_target`].
+    standing_target: Option<String>,
     session_id: Uuid,
     speaker_user_id: Option<Uuid>,
     /// Listener-pays (spec 0099): deliver this Gemini output only to the listeners who
@@ -689,7 +694,10 @@ impl SessionReader {
             return;
         }
         let ts = Utc::now();
-        let targets = self.rooms.get_room_languages(&self.room, &self.speaker_id);
+        let targets = with_standing_target(
+            self.rooms.get_room_languages(&self.room, &self.speaker_id),
+            self.standing_target.as_deref(),
+        );
         let glossary = self.glossary.as_ref().and_then(|g| g.cached(&self.room));
         let translator = self.translator.clone();
         let source_lang = self.source_lang.clone();
@@ -801,6 +809,7 @@ mod tests {
             speaker_user_id: None,
             glossary: None,
             segmentation: None,
+            standing_target: None,
         }
     }
 
@@ -938,6 +947,73 @@ mod tests {
             frames[0].contains("inputAudioTranscription"),
             "input transcription must be enabled at setup level: {}",
             frames[0]
+        );
+    }
+
+    /// The production call of 2026-12-22, end to end: nobody but the telephone in the room,
+    /// and what the recipient said must still reach the database. `standing` is what the
+    /// phone leg now sets; without it this is the empty transcript the customer saw.
+    async fn words_stored_from_a_lone_phone(standing: Option<&str>) -> Option<i64> {
+        let pool = crate::db::connect(&std::env::var("DATABASE_URL").ok()?)
+            .await
+            .ok()?;
+        crate::db::migrate(&pool).await.ok()?;
+        let svc = crate::transcripts::TranscriptService::new(pool.clone());
+        let mock = RealtimeMock::start(Dialect::Gemini).await;
+        mock.reply_with(vec![Reply::Transcript {
+            original: "ci vediamo il 22 dicembre, sono 31 euro, arrivederci".into(),
+            translated: "nos vemos el 22 de diciembre, son 31 euros, adiós".into(),
+        }]);
+        let rm = RoomManager::new();
+        let room = format!("ph-{}", Uuid::new_v4().simple());
+        join_peer(&rm, &room, "phone-1", "it");
+        let mut ctx = speaker_ctx(&room, "phone-1", "it");
+        ctx.standing_target = standing.map(str::to_string);
+        let session_id = ctx.session_id;
+        svc.session_started(session_id, &room).await.unwrap();
+        let mut d = deps(rm);
+        d.transcripts = Some(svc.clone());
+        let SessionOutcome::Started(tx) = PremiumEngine::new(&cfg_against(&mock, 4))
+            .start_session(ctx, d)
+            .await
+        else {
+            panic!("session did not start")
+        };
+        for _ in 0..15 {
+            let _ = tx.send(vec![0u8; 4800]).await;
+            sleep(Duration::from_millis(100)).await;
+        }
+        drop(tx); // the far end hangs up
+        let mut n = 0;
+        for _ in 0..40 {
+            sleep(Duration::from_millis(250)).await;
+            svc.flush().await;
+            n = sqlx::query_scalar(
+                "SELECT count(*) FROM transcript_events
+                  WHERE session_id = $1 AND original_text LIKE '%22 dicembre%arrivederci%'",
+            )
+            .bind(session_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if n > 0 || standing.is_none() {
+                break;
+            }
+        }
+        Some(n)
+    }
+
+    #[tokio::test]
+    async fn a_lone_phone_is_transcribed_for_the_operator_who_has_not_joined() {
+        let Some(n) = words_stored_from_a_lone_phone(Some("es")).await else {
+            eprintln!("skipping — no DATABASE_URL");
+            return;
+        };
+        assert_eq!(n, 1, "date, amount and goodbye must be stored, once");
+        assert_eq!(
+            words_stored_from_a_lone_phone(None).await,
+            Some(0),
+            "without a standing target the words are lost: this is the bug, pinned"
         );
     }
 
