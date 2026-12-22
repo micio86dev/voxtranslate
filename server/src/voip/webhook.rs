@@ -607,6 +607,12 @@ pub async fn run_sweep(state: crate::AppState, interval: std::time::Duration, ba
             Err(e) => tracing::error!(error = %e, "voip ai analysis sweep failed"),
         }
 
+        // Never fatal and never blocking: a count and a stable code an alert can match on.
+        match report_stuck_states(pool).await {
+            Ok(r) => r.log(),
+            Err(e) => tracing::error!(error = %e, "voip stuck-state report failed"),
+        }
+
         if let Some(provider) = state.telephony.as_deref() {
             match reconcile_costs(pool, provider, &state.config, batch).await {
                 Ok(0) => {}
@@ -615,6 +621,84 @@ pub async fn run_sweep(state: crate::AppState, interval: std::time::Duration, ba
             }
         }
     }
+}
+
+/// How many calls are sitting in a state that should have resolved by now.
+///
+/// Each of these used to be invisible: the call looked fine and the dashboard said
+/// "generating" or showed nothing. The sweeps above repair what they can; this names what
+/// they left behind, with a stable `code` an alert rule can match on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StuckStates {
+    /// Transcript still `live` long after the call ended.
+    pub transcript: i64,
+    /// AI analysis asked for, never queued, no error recorded, long after the call ended.
+    pub analysis: i64,
+    /// A completed call the carrier has not been matched against for hours.
+    pub provider_cost_missing: i64,
+}
+
+impl StuckStates {
+    pub fn is_clean(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn log(&self) {
+        if self.transcript > 0 {
+            tracing::error!(
+                code = "voip_stuck_transcript",
+                count = self.transcript,
+                "calls with a transcript stuck live"
+            );
+        }
+        if self.analysis > 0 {
+            tracing::error!(
+                code = "voip_stuck_analysis",
+                count = self.analysis,
+                "calls whose AI analysis never ran"
+            );
+        }
+        if self.provider_cost_missing > 0 {
+            tracing::warn!(
+                code = "voip_provider_cost_missing",
+                count = self.provider_cost_missing,
+                "completed calls with no provider cost matched"
+            );
+        }
+    }
+}
+
+/// Count calls stuck in each unresolved state. Read-only.
+pub async fn report_stuck_states(pool: &Pool) -> Result<StuckStates, sqlx::Error> {
+    report_stuck_states_in(pool, None).await
+}
+
+/// The same count, optionally narrowed to one organisation.
+pub async fn report_stuck_states_in(
+    pool: &Pool,
+    org_id: Option<Uuid>,
+) -> Result<StuckStates, sqlx::Error> {
+    let (transcript, analysis, provider_cost_missing): (i64, i64, i64) = sqlx::query_as(
+        "SELECT
+            count(*) FILTER (WHERE transcription_status = 'live'
+                               AND ended_at < now() - interval '30 minutes'),
+            count(*) FILTER (WHERE ai_analysis_requested AND ai_analysis_enqueued_at IS NULL
+                               AND ai_analysis_error IS NULL AND status IN ('completed', 'failed')
+                               AND ended_at < now() - interval '1 hour'),
+            count(*) FILTER (WHERE status = 'completed' AND provider_cost_status IS NULL
+                               AND ended_at < now() - interval '3 hours')
+           FROM voip_calls
+          WHERE ended_at > now() - interval '7 days'
+            AND ($1::uuid IS NULL OR org_id = $1)",
+    )
+    .bind(org_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(StuckStates {
+        transcript,
+        analysis,
+        provider_cost_missing,
+    })
 }
 
 /// Most times an analysis is retried before it is reported as failed.

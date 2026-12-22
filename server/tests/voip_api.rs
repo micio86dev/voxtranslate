@@ -1122,6 +1122,46 @@ async fn reading_settings_is_a_member_action_and_changing_them_is_an_admin_one()
 }
 
 #[tokio::test]
+async fn calls_stuck_in_an_unresolved_state_are_counted_and_healthy_ones_are_not() {
+    let srv = srv!();
+    let (owner, _) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    let before = voxtranslate_server::voip::webhook::report_stuck_states_in(&srv.pool, Some(org))
+        .await
+        .unwrap();
+
+    let stuck = make_call(&srv, org, owner).await;
+    sqlx::query(
+        "UPDATE voip_calls SET status = 'completed', transcription_status = 'live',
+                ended_at = now() - interval '4 hours', provider_cost_status = NULL
+          WHERE id = $1",
+    )
+    .bind(stuck)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+    let fine = make_call(&srv, org, owner).await;
+    sqlx::query(
+        "UPDATE voip_calls SET status = 'completed', transcription_status = 'ready',
+                ended_at = now() - interval '2 hours', provider_cost_status = 'matched'
+          WHERE id = $1",
+    )
+    .bind(fine)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+
+    let after = voxtranslate_server::voip::webhook::report_stuck_states_in(&srv.pool, Some(org))
+        .await
+        .unwrap();
+    assert_eq!(after.transcript, before.transcript + 1);
+    assert_eq!(
+        after.provider_cost_missing,
+        before.provider_cost_missing + 1
+    );
+}
+
+#[tokio::test]
 async fn summary_and_sentiment_are_two_choices_and_the_old_switch_still_means_both() {
     let srv = srv!();
     let (owner, jwt) = user(&srv).await;
