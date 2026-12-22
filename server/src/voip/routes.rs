@@ -89,10 +89,6 @@ pub fn routes() -> Router<AppState> {
             get(get_settings).put(put_settings),
         )
         .route(
-            "/api/business/organizations/{org_id}/voip/settings/engine-notice",
-            axum::routing::delete(dismiss_engine_notice),
-        )
-        .route(
             "/api/business/organizations/{org_id}/voip/numbers",
             get(numbers).post(number_mgmt::buy),
         )
@@ -1926,24 +1922,7 @@ pub async fn get_settings(
     .await
     .map_err(db_err)?
     .flatten();
-    // Set once by migration 075 when the stored default was Enhanced, which cannot carry a
-    // phone leg; cleared when an admin has seen it. The settings page and the dialer show
-    // it, so a billing-relevant change of default is never silent.
-    let migrated: Option<(String, Option<chrono::DateTime<chrono::Utc>>)> = sqlx::query_as(
-        "SELECT default_engine_migrated_from, default_engine_notice_seen_at
-           FROM voip_org_settings
-          WHERE org_id = $1 AND default_engine_migrated_from IS NOT NULL",
-    )
-    .bind(org_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(db_err)?;
-    let engine_notice = migrated
-        .filter(|(_, seen)| seen.is_none())
-        .map(|(from, _)| json!({"from": from, "to": s.default_engine_id}));
-
     Ok(Json(json!({
-        "default_engine_notice": engine_notice,
         "enabled": s.policy.enabled,
         "home_country": s.home_country,
         "allowed_countries": s.policy.allowed_countries,
@@ -1968,25 +1947,6 @@ pub async fn get_settings(
         "capture_available": capture_available(&state),
     }))
     .into_response())
-}
-
-/// `DELETE …/voip/settings/engine-notice` (admin) — "I have seen that my default tier changed".
-pub async fn dismiss_engine_notice(
-    State(state): State<AppState>,
-    user: AuthUser,
-    Path(org_id): Path<Uuid>,
-) -> Result<Response, Response> {
-    let pool = require_pool(&state)?;
-    require_role(pool, org_id, user.user_id, ADMIN).await?;
-    sqlx::query(
-        "UPDATE voip_org_settings SET default_engine_notice_seen_at = now()
-          WHERE org_id = $1 AND default_engine_migrated_from IS NOT NULL",
-    )
-    .bind(org_id)
-    .execute(pool)
-    .await
-    .map_err(db_err)?;
-    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 #[derive(Debug, Deserialize)]

@@ -25,7 +25,7 @@ then 0.25.0 / 1.72.0 for T10-T12. Runner: `cargo test`, vitest, `astro check`, P
 - [x] T3 (S3) recording availability before the call, recovery after it, transcript rebuilt from the recording
 - [x] T4 (S4) provider cost from Telnyx detail records, learned rates, destination margin alert (migration 079)
 - [x] T5 (S5) one price breakdown everywhere, margin guardrail per destination
-- [ ] T6 (S6) remove Enhanced from phone surfaces
+- [x] T6 (S6) remove Enhanced from phone surfaces
 - [ ] T7 (S7) operator audio in the dashboard
 - [ ] T8 (S8) consent evidence
 - [ ] T9 (S6) analytics

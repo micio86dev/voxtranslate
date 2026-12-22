@@ -2324,7 +2324,7 @@ async fn the_dialer_the_check_and_the_finished_call_tell_one_story_about_the_pri
 static ENGINE_DEFAULT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test]
-async fn an_enhanced_default_is_migrated_to_standard_with_a_notice_until_dismissed() {
+async fn an_enhanced_default_is_migrated_to_standard_and_cannot_come_back() {
     let _serial = ENGINE_DEFAULT_LOCK.lock().await;
     let srv = srv!();
     let (owner, jwt) = user(&srv).await;
@@ -2364,28 +2364,10 @@ async fn an_enhanced_default_is_migrated_to_standard_with_a_notice_until_dismiss
         s["default_engine_id"], "standard",
         "never a pricier tier: {s}"
     );
-    assert_eq!(s["default_engine_notice"]["from"], "cartesia", "{s}");
-    assert_eq!(s["default_engine_notice"]["to"], "standard", "{s}");
-
-    // Dismissing is an admin action, and it clears the notice for good.
-    let dismiss = client()
-        .delete(format!("{settings}/engine-notice"))
-        .bearer_auth(&jwt)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(dismiss.status(), 204);
-    let s2: Value = client()
-        .get(&settings)
-        .bearer_auth(&jwt)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(s2["default_engine_notice"].is_null(), "{s2}");
-    assert_eq!(s2["default_engine_id"], "standard");
+    assert!(
+        s.get("default_engine_notice").is_none(),
+        "the tier is not a thing a phone customer is told about: {s}"
+    );
 
     // And Enhanced can no longer be chosen again.
     let put = client()

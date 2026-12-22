@@ -43,7 +43,6 @@ Verified against the code, not against a vendor page.
 | Tier | Engine id | STT + translation + TTS | Region | Evidence |
 |---|---|---|---|---|
 | Standard (default and capacity fallback) | `standard` | Alibaba Model Studio, Qwen realtime | **Singapore** | `engine/qwen.rs` → `dashscope-intl.aliyuncs.com` |
-| Enhanced (meetings only — never on a phone call) | `cartesia` | Cartesia Ink / Sonic, **browser-direct** | **United States** | `engine/cartesia.rs`, `api.cartesia.ai` |
 | Pro | `premium` *(historical id)* | OpenAI Realtime | **United States** | `engine/openai.rs` |
 | Premium | `gemini_live_translate` | Google Gemini Live | **United States / global** | `engine/gemini.rs` |
 | **Every tier** | — | Groq, for subtitle / chat / transcript **text** | **United States** | `groq.rs:8` |
@@ -101,7 +100,6 @@ Only Telnyx is new. Everything else was already a subprocessor for meetings.
 | Groq | Text translation on every tier; AI summaries | Transcript text, chat text | United States | Third-country transfer — SCCs to be confirmed |
 | OpenAI | Pro tier | Call audio, transcript text | United States | Third-country transfer — SCCs to be confirmed |
 | Google (Gemini) | Premium tier | Call audio, transcript text | United States | Third-country transfer — SCCs to be confirmed |
-| Cartesia | Enhanced tier (browser-direct, meetings only; a phone leg never reaches it) | Meeting audio | United States | Third-country transfer — SCCs to be confirmed |
 | Deepgram | Batch transcription of recordings | Recording audio | United States | Third-country transfer — SCCs to be confirmed |
 | Supabase | Database and object storage | Call metadata, transcripts, recordings | EU — Ireland | Intra-EU |
 | Railway / GCP | Control plane | Call metadata in transit | EU — Netherlands | Intra-EU |
