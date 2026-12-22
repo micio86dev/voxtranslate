@@ -2233,6 +2233,120 @@ async fn an_enhanced_default_is_migrated_to_standard_with_a_notice_until_dismiss
 }
 
 #[tokio::test]
+async fn the_ledger_pages_without_gaps_links_calls_and_exports_a_safe_csv() {
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    let call = make_call(&srv, org, owner).await;
+    let session: Uuid = sqlx::query_scalar("SELECT session_id FROM voip_calls WHERE id = $1")
+        .bind(call)
+        .fetch_one(&srv.pool)
+        .await
+        .unwrap();
+    // Five rows, three of them sharing ONE timestamp: a cursor on created_at alone would
+    // skip or repeat across the page boundary.
+    for (i, (kind, amount, desc)) in [
+        ("purchase", 100, "top-up"),
+        ("voip_hold", -10, "hold"),
+        ("voip_hold_release", 4, "release"),
+        ("voip_overage", -1, "=HYPERLINK(\"http://x\")"),
+        ("voip_call", -6, "call"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = if i < 2 {
+            format!("now() - interval '{} minute'", 10 - i)
+        } else {
+            "now()".to_string()
+        };
+        sqlx::query(&format!(
+            "INSERT INTO organization_credits_transactions
+                 (org_id, amount, type, description, session_id, created_at)
+             VALUES ($1, $2, $3, $4, $5, {at})"
+        ))
+        .bind(org)
+        .bind(amount)
+        .bind(kind)
+        .bind(desc)
+        .bind(if kind.starts_with("voip_") {
+            Some(session)
+        } else {
+            None
+        })
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    }
+    let url = format!("{}/api/business/organizations/{org}/credits", base(&srv));
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut req = client()
+            .get(&url)
+            .bearer_auth(&jwt)
+            .query(&[("limit", "2")]);
+        if let Some(c) = &cursor {
+            req = req.query(&[("before", c.as_str())]);
+        }
+        let page: Value = req.send().await.unwrap().json().await.unwrap();
+        for t in page["transactions"].as_array().unwrap() {
+            seen.push(t.clone());
+        }
+        cursor = page["next_cursor"].as_str().map(str::to_string);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    let ids: std::collections::HashSet<_> = seen.iter().map(|t| t["id"].to_string()).collect();
+    assert_eq!(seen.len(), 5, "every row exactly once");
+    assert_eq!(ids.len(), 5, "no row repeated across pages");
+    let hold = seen.iter().find(|t| t["type"] == "voip_hold").unwrap();
+    assert_eq!(
+        hold["call_id"],
+        call.to_string(),
+        "a hold links to its call"
+    );
+    let purchase = seen.iter().find(|t| t["type"] == "purchase").unwrap();
+    assert!(purchase["call_id"].is_null());
+
+    let csv = client()
+        .get(format!("{url}/export"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csv.status(), 200);
+    let body = csv.text().await.unwrap();
+    assert!(body.starts_with("created_at,type,amount,call_id,description\n"));
+    assert_eq!(body.lines().count(), 6);
+    assert!(
+        body.contains("\"'=HYPERLINK"),
+        "a description that is a formula must not stay one: {body}"
+    );
+
+    // A plain member sees neither.
+    let (member, member_jwt) = user(&srv).await;
+    sqlx::query(
+        "INSERT INTO organization_members (org_id, user_id, role) VALUES ($1, $2, 'member')",
+    )
+    .bind(org)
+    .bind(member)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+    for u in [url.clone(), format!("{url}/export")] {
+        let r = client()
+            .get(&u)
+            .bearer_auth(&member_jwt)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403, "{u}");
+    }
+}
+
+#[tokio::test]
 async fn a_different_attempt_key_is_a_different_call() {
     let srv = srv!();
     let (owner, jwt) = user(&srv).await;

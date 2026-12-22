@@ -190,6 +190,10 @@ pub fn routes() -> Router<AppState> {
             get(billing::credits),
         )
         .route(
+            "/api/business/organizations/{org_id}/credits/export",
+            get(billing::credits_export),
+        )
+        .route(
             "/api/business/organizations/{org_id}/invoices",
             get(billing::invoices),
         )
