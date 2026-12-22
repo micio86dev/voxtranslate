@@ -53,6 +53,10 @@ pub struct BuyBody {
     country: String,
     #[serde(default)]
     area_code: Option<String>,
+    /// The type searched for. Without it a toll-free offer was looked up among local numbers
+    /// and refused as no longer available.
+    #[serde(default)]
+    kind: Option<String>,
     /// The caller's key. The same key must buy the same number once, however many times a
     /// flaky network makes the client retry.
     purchase_key: String,
@@ -116,6 +120,23 @@ pub async fn search(
         .await
         .map_err(provider_err)?;
 
+    // What a regulator will ask for, BEFORE anything is paid. The offer itself rarely says, so
+    // the carrier's own list for this country and type is read. `null` = it could not be read,
+    // which the page says; an empty list means nothing is asked.
+    let documents: Option<Vec<String>> = provider(&state)?
+        .list_requirements(&crate::telephony::RequirementQuery {
+            country: q.country.clone(),
+            kind: q
+                .kind
+                .as_deref()
+                .map_or(NumberKind::Local, NumberKind::parse),
+            action: crate::telephony::RequirementAction::Ordering,
+        })
+        .await
+        .map(|specs| specs.into_iter().map(|s| s.name).collect())
+        .map_err(|e| tracing::warn!(error = %e, "could not read a number's requirements"))
+        .ok();
+
     // Only customer prices cross the boundary. What the carrier charges us is ours, the
     // same rule `CallDetailRow` follows for a call's provider cost.
     let priced: Vec<_> = offers
@@ -139,11 +160,15 @@ pub async fn search(
                 "total_due_now": (monthly + setup).to_string(),
                 "currency": o.currency,
                 "regulatory_requirement": o.regulatory_requirement,
+                // null = the carrier did not say. Never rendered as "no".
+                "sms": (!o.features.is_empty()).then(|| o.features.iter().any(|f| f == "sms")),
+                "emergency": (!o.features.is_empty())
+                    .then(|| o.features.iter().any(|f| f == "emergency")),
             }))
         })
         .collect::<Result<_, Response>>()?;
 
-    Ok(Json(json!({ "offers": priced })).into_response())
+    Ok(Json(json!({ "offers": priced, "required_documents": documents })).into_response())
 }
 
 /// Find the offer for one specific number, so the price comes from the carrier rather than
@@ -157,7 +182,7 @@ async fn offer_for(state: &AppState, body: &BuyBody) -> Result<NumberOffer, Resp
         .search_numbers(NumberSearch {
             country: body.country.clone(),
             area_code: body.area_code.clone(),
-            kind: None,
+            kind: body.kind.as_deref().map(NumberKind::parse),
             limit: 10,
         })
         .await
@@ -262,6 +287,11 @@ pub async fn buy(
         .await
         .map_err(provider_err)?;
 
+    // The carrier took the order and refused it in the same breath: nothing was bought.
+    if bought.status == NumberStatus::Failed {
+        return Err(refuse(StatusCode::CONFLICT, "number_unavailable"));
+    }
+
     let mut tx = pool.begin().await.map_err(db_err)?;
     // Setup fee plus the first month, charged once. The next monthly charge is the renewal
     // thirty days out, so no month is billed twice.
@@ -290,14 +320,17 @@ pub async fn buy(
                 // the honest repair: we do not keep something the customer cannot pay for,
                 // and we do not bill them for it either.
                 let _ = provider(&state)?
-                    .release_number(&bought.provider_number_id)
+                    .release_number(&bought.provider_number_id, dest.as_str())
                     .await;
                 return Err(refuse(StatusCode::PAYMENT_REQUIRED, "insufficient_credits"));
             }
         }
     }
 
-    let status = if bought.regulatory_requirement.is_some() {
+    // An order still in progress goes to the same sweep as one waiting on paperwork: both are
+    // settled by asking the carrier. `ordering` on its own is a state nothing ever revisits.
+    let waiting = bought.status == NumberStatus::Ordering && bought.order.is_some();
+    let status = if bought.regulatory_requirement.is_some() || waiting {
         NumberStatus::PendingRegulatory
     } else {
         bought.status
@@ -362,7 +395,7 @@ pub async fn buy(
             // logged at error level with the carrier's own id.
             tracing::error!(error = %e, "number bought but not recorded; releasing it");
             if let Err(re) = provider(&state)?
-                .release_number(&bought.provider_number_id)
+                .release_number(&bought.provider_number_id, dest.as_str())
                 .await
             {
                 tracing::error!(
@@ -521,7 +554,7 @@ pub async fn release(
 
     if let Some(id) = provider_number_id {
         provider(&state)?
-            .release_number(&ProviderNumberId(id))
+            .release_number(&ProviderNumberId(id), &e164)
             .await
             .map_err(provider_err)?;
     }
@@ -564,11 +597,12 @@ pub async fn release(
 async fn provider_release(
     provider: Option<&dyn crate::telephony::TelephonyProvider>,
     provider_number_id: &str,
+    e164: &str,
 ) -> bool {
     let Some(p) = provider else {
         return false;
     };
-    p.release_number(&ProviderNumberId(provider_number_id.to_string()))
+    p.release_number(&ProviderNumberId(provider_number_id.to_string()), e164)
         .await
         .is_ok()
 }
@@ -617,7 +651,7 @@ pub async fn renew_due(
         // request, never as a consequence of an unpaid renewal (that suspends, see below).
         if cancel_at_period_end {
             let released = match provider_number_id {
-                Some(pid) => provider_release(provider, &pid).await,
+                Some(pid) => provider_release(provider, &pid, &e164).await,
                 None => true,
             };
             if released {
