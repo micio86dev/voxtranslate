@@ -447,17 +447,15 @@ pub fn remove_phone_leg_and_notify(
 /// `any_premium_ok` gate: "no premium engine running (here: can't run) -> serve everyone".
 fn phone_session_deps(
     state: &crate::AppState,
-    may_transcribe: bool,
+    call_id: Uuid,
     transcript_writer: crate::engine::TranscriptWriter,
 ) -> SessionDeps {
     SessionDeps {
         rooms: state.rooms.clone(),
         moderator: state.moderator.clone(),
-        transcripts: if may_transcribe {
-            state.transcripts.clone()
-        } else {
-            None
-        },
+        // Gated PER EVENT on the call's own stamp, not decided once here: see
+        // `TranscriptService::for_call`.
+        transcripts: state.transcripts.as_ref().map(|t| t.for_call(call_id)),
         participant_row: None,
         listener_pays: false,
         translator: state.translator.clone(),
@@ -512,17 +510,18 @@ where
     // disclosure has been spoken, before a press-key gate could be answered, and even for
     // an org that never asked for transcription at all. The consent machinery stamps
     // columns and gates the carrier's recorder; it has no reach into this pipeline, so
-    // the gate has to be here, at the only place that decides what the engine is given.
+    // the gate has to be here, at the only place that decides what the engine is given —
+    // and it is asked per event (`TranscriptService::for_call`), because the stamp lands
+    // after this session has already opened.
     //
     // `transcription_started_at` is the authority, not the request: it is written by
     // `voip::disclosure::start_capture` only after the disclosure is on the record and,
     // where a gate applies, granted.
-    let may_transcribe = transcription_permitted(state, leg.call_id).await;
     // Built once and cloned into every attempt below (including a fallback retry), so a
     // downgrade to the default engine still elects itself as this turn's writer instead
     // of losing the claim to nobody. See `engine::TranscriptWriter`.
     let transcript_writer = crate::engine::TranscriptWriter::default();
-    let build_deps = || phone_session_deps(state, may_transcribe, transcript_writer.clone());
+    let build_deps = || phone_session_deps(state, leg.call_id, transcript_writer.clone());
 
     let (outcome, active_engine) =
         open_engine_session(&state.engines, leg.call_id, engine, &build_ctx, &build_deps).await;
@@ -1015,6 +1014,20 @@ pub async fn arm_media(
         if let Some(leg) = state.voip_calls.take(call_id) {
             state.rooms.remove(&leg.room, &leg.peer_id, leg.conn);
         }
+        // Name the stage that broke, so the call's page says "no audio path" instead of
+        // "generating" forever. Only a transcript that was still expected is touched.
+        if let Some(pool) = state.pool.as_ref() {
+            let _ = sqlx::query(
+                "UPDATE voip_calls
+                    SET transcription_status = 'failed',
+                        transcription_reason = COALESCE(transcription_reason, 'media_start_failed'),
+                        updated_at = now()
+                  WHERE id = $1 AND transcription_status = 'live'",
+            )
+            .bind(call_id)
+            .execute(pool)
+            .await;
+        }
     }
 }
 
@@ -1104,7 +1117,11 @@ mod tests {
         cfg.listener_pays = true;
         let state = crate::AppState::new(cfg);
 
-        let deps = phone_session_deps(&state, false, crate::engine::TranscriptWriter::default());
+        let deps = phone_session_deps(
+            &state,
+            Uuid::new_v4(),
+            crate::engine::TranscriptWriter::default(),
+        );
 
         assert!(
             !deps.listener_pays,

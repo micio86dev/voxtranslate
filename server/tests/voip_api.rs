@@ -3109,6 +3109,70 @@ async fn a_transcript_is_never_kept_without_a_stamp_that_says_it_may_be() {
 }
 
 #[tokio::test]
+async fn a_segment_spoken_before_consent_is_dropped_and_one_after_it_is_kept() {
+    // The consent stamp lands AFTER the engine session opens (a press-key gate is answered
+    // seconds into the call). The gate was read once at session start, so such a call
+    // transcribed nothing, ever — production, 2026-12-21. It is now asked per segment.
+    let srv = srv!();
+    let (owner, jwt) = user(&srv).await;
+    let org = make_org(&srv, owner, "owner").await;
+    enable_dialing_with_capture(&srv, org, &jwt).await;
+    let (call_id, leg) = dial_and_answer(&srv, org, &jwt, "zh").await;
+    let session_id: Uuid = sqlx::query_scalar("SELECT session_id FROM voip_calls WHERE id = $1")
+        .bind(call_id)
+        .fetch_one(&srv.pool)
+        .await
+        .unwrap();
+
+    let svc = voxtranslate_server::transcripts::TranscriptService::new(srv.pool.clone())
+        .for_call(call_id);
+    let say = |text: &str| voxtranslate_server::transcripts::TranscriptEvent {
+        session_id,
+        kind: voxtranslate_server::transcripts::EventKind::Speech,
+        speaker_peer_id: "phone".into(),
+        speaker_user_id: None,
+        speaker_name: "Phone".into(),
+        original_text: text.into(),
+        original_lang: "zh".into(),
+        translations: Default::default(),
+        ts: chrono::Utc::now(),
+    };
+    let rows = |text: &'static str| {
+        let pool = srv.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM transcript_events WHERE session_id = $1 AND original_text = $2",
+            )
+            .bind(session_id)
+            .bind(text)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    svc.record(say("before"));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    svc.flush().await;
+    assert_eq!(
+        rows("before").await,
+        0,
+        "words before consent are never kept"
+    );
+
+    post_event(&srv, call_id, &leg, "dtmf", Some('1')).await;
+    svc.record(say("after"));
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        svc.flush().await;
+        if rows("after").await == 1 {
+            break;
+        }
+    }
+    assert_eq!(rows("after").await, 1, "words after consent must be kept");
+}
+
+#[tokio::test]
 async fn a_recipient_who_could_not_be_told_is_never_captured() {
     // The compliance branch. If the announcement cannot be delivered — the carrier refuses
     // the `speak`, or cannot speak at all — the call carries on and capture does NOT start.

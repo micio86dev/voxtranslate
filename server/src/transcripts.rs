@@ -174,6 +174,17 @@ type EventRow = (
 pub struct TranscriptService {
     pool: Pool,
     tx: mpsc::UnboundedSender<RecorderMsg>,
+    /// Set on a clone handed to a telephone leg: events are kept only once the call row
+    /// carries `transcription_started_at`. See [`TranscriptService::for_call`].
+    gate: Option<CallGate>,
+}
+
+/// "May this call keep words yet?", asked per event rather than once at session start.
+#[derive(Clone)]
+struct CallGate {
+    call_id: Uuid,
+    /// Latched once the stamp has been seen; the stamp is never cleared mid-call.
+    open: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl TranscriptService {
@@ -181,7 +192,30 @@ impl TranscriptService {
     pub fn new(pool: Pool) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         tokio::spawn(run_recorder(pool.clone(), rx));
-        Self { pool, tx }
+        Self {
+            pool,
+            tx,
+            gate: None,
+        }
+    }
+
+    /// A clone that keeps an event only once `call_id` has been permitted to transcribe
+    /// (`voip_calls.transcription_started_at`, written by `voip::disclosure::start_capture`
+    /// after the disclosure is on the record and any consent gate is answered).
+    ///
+    /// The permission arrives AFTER the engine session opens — a press-key gate is
+    /// answered seconds into the call — so deciding once at session start (as this used to)
+    /// meant a call with a consent step never transcribed anything, silently. Asking per
+    /// event closes that: words spoken before the stamp are dropped, words after it kept.
+    /// Fails closed: an unreadable row or a query error keeps nothing.
+    pub fn for_call(&self, call_id: Uuid) -> Self {
+        Self {
+            gate: Some(CallGate {
+                call_id,
+                open: Default::default(),
+            }),
+            ..self.clone()
+        }
     }
 
     /// Ensure the session row exists. Idempotent — every joiner calls it, the
@@ -263,7 +297,35 @@ impl TranscriptService {
     /// Queue an event for batched insertion. Fire-and-forget: never blocks the
     /// subtitle/chat hot path.
     pub fn record(&self, event: TranscriptEvent) {
-        let _ = self.tx.send(RecorderMsg::Event(Box::new(event)));
+        use std::sync::atomic::Ordering;
+        let Some(gate) = self.gate.clone() else {
+            let _ = self.tx.send(RecorderMsg::Event(Box::new(event)));
+            return;
+        };
+        if gate.open.load(Ordering::Relaxed) {
+            let _ = self.tx.send(RecorderMsg::Event(Box::new(event)));
+            return;
+        }
+        let (pool, tx) = (self.pool.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let stamped = sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
+                "SELECT transcription_started_at FROM voip_calls WHERE id = $1",
+            )
+            .bind(gate.call_id)
+            .fetch_optional(&pool)
+            .await;
+            match stamped {
+                Ok(Some(Some(_))) => {
+                    gate.open.store(true, Ordering::Relaxed);
+                    let _ = tx.send(RecorderMsg::Event(Box::new(event)));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::error!(call_id = %gate.call_id, error = %e,
+                        "could not read consent state; not transcribing");
+                }
+            }
+        });
     }
 
     /// Barrier: resolves once everything queued so far is in the database.
