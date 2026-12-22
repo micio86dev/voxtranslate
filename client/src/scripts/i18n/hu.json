@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "Hívóazonosító",
   "phoneCallerIdPlaceholder": "Szervezet alapértelmezett",
   "phonePricePerMinute": "{price} / perc",
+  "phoneStartedMinute": "Ebből {price} minden megkezdett percért; a többi másodperc alapon.",
   "phoneCallButton": "Hívás",
   "phoneDialingButton": "Hívás folyamatban…",
   "phoneMicRequired": "Engedélyezze a mikrofon hozzáférést a híváshoz.",

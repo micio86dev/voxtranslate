@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "د زنګ وهونکي پېژند",
   "phoneCallerIdPlaceholder": "د سازمان ډیفالټ",
   "phonePricePerMinute": "{price} فی دقیقې",
+  "phoneStartedMinute": "له دې څخه {price} د هرې پیل شوې دقیقې لپاره؛ پاتې د ثانیې له مخې.",
   "phoneCallButton": "زنګ وهل",
   "phoneDialingButton": "زنګ ووهل...",
   "phoneMicRequired": "د دې زنګ لپاره د مایکروفون لاسرسی اجازه ورکړئ.",

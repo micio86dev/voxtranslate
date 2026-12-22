@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "कॉल करणारा आयडी",
   "phoneCallerIdPlaceholder": "संस्थेचा डीफॉल्ट",
   "phonePricePerMinute": "{price} प्रति मिनिट",
+  "phoneStartedMinute": "यापैकी {price} सुरू झालेल्या प्रत्येक मिनिटासाठी; उर्वरित सेकंदानुसार.",
   "phoneCallButton": "कॉल",
   "phoneDialingButton": "कॉल करत आहे…",
   "phoneMicRequired": "हा कॉल करण्यासाठी मायक्रोफोन प्रवेश द्या.",

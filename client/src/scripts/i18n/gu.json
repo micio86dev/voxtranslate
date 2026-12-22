@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "કૉલર ID",
   "phoneCallerIdPlaceholder": "સંસ્થા ડિફોલ્ટ",
   "phonePricePerMinute": "{price} પ્રતિ મિનિટ",
+  "phoneStartedMinute": "તેમાંથી {price} દરેક શરૂ થયેલી મિનિટ માટે; બાકીનું સેકન્ડ પ્રમાણે.",
   "phoneCallButton": "કૉલ",
   "phoneDialingButton": "કૉલ કરી રહ્યા છીએ…",
   "phoneMicRequired": "આ કૉલ કરવા માટે માઇક્રોફોન ઍક્સેસ મંજૂર કરો.",

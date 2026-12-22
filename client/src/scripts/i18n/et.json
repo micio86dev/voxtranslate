@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "Helistaja ID",
   "phoneCallerIdPlaceholder": "Organisatsiooni vaikimisi",
   "phonePricePerMinute": "{price} minutiga",
+  "phoneStartedMinute": "Sellest {price} iga alustatud minuti eest; ülejäänu sekundipõhiselt.",
   "phoneCallButton": "Helista",
   "phoneDialingButton": "Helistamine…",
   "phoneMicRequired": "Luba mikrofonile juurdepääs selle kõne tegemiseks.",

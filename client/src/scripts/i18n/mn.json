@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "Холболтын ID",
   "phoneCallerIdPlaceholder": "Байгууллагын анхдагч",
   "phonePricePerMinute": "{price} минутын төлбөр",
+  "phoneStartedMinute": "Үүнээс {price} нь эхэлсэн минут тутамд; үлдсэн нь секундээр.",
   "phoneCallButton": "Дуудах",
   "phoneDialingButton": "Дугаар дуудж байна…",
   "phoneMicRequired": "Энэ дуудлага хийхийн тулд микрофоныг нээхийг зөвшөөрөх хэрэгтэй.",

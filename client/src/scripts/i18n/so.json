@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "Aqoonsiga wacaha",
   "phoneCallerIdPlaceholder": "Dejinta ururka",
   "phonePricePerMinute": "{price} halkii daqiiqo",
+  "phoneStartedMinute": "Kuwaas oo {price} ah daqiiqad kasta oo bilaabata; inta kale ilbiriqsi ahaan.",
   "phoneCallButton": "Wac",
   "phoneDialingButton": "Wacaya…",
   "phoneMicRequired": "Ogolaada gelitaanka mikrofoonka si wicitaankan loo sameeyo.",

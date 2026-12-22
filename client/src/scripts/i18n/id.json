@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "ID Panggilan",
   "phoneCallerIdPlaceholder": "Default organisasi",
   "phonePricePerMinute": "{price} per menit",
+  "phoneStartedMinute": "Termasuk {price} untuk setiap menit yang dimulai; sisanya per detik.",
   "phoneCallButton": "Panggil",
   "phoneDialingButton": "Memanggil…",
   "phoneMicRequired": "Izinkan akses mikrofon untuk melakukan panggilan ini.",

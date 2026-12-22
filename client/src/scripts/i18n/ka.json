@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "დარეკողի ID",
   "phoneCallerIdPlaceholder": "ორგანიზაციის ნაგულისხმევი",
   "phonePricePerMinute": "{price} თითო წუთში",
+  "phoneStartedMinute": "აქედან {price} ყოველ დაწყებულ წუთზე; დანარჩენი წამობრივად.",
   "phoneCallButton": "დარეკვა",
   "phoneDialingButton": "დარეკვა…",
   "phoneMicRequired": "მიეცით მიკროფონის წვდომა, რათა დარეკვა მოხდეს.",

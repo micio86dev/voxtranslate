@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "കോളർ ഐഡി",
   "phoneCallerIdPlaceholder": "സംഘടനയുടെ ഡീഫോൾട്ട്",
   "phonePricePerMinute": "{price} / മിനിറ്റ്",
+  "phoneStartedMinute": "ഇതിൽ {price} ആരംഭിച്ച ഓരോ മിനിറ്റിനും; ബാക്കി സെക്കൻഡ് കണക്കിൽ.",
   "phoneCallButton": "വിളിക്കുക",
   "phoneDialingButton": "വിളിക്കുന്നു…",
   "phoneMicRequired": "ഈ വിളി നടത്താൻ മൈക്രോഫോൺ ആക്സസ് അനുവദിക്കുക.",

@@ -81,7 +81,8 @@ pub async fn apply(pool: &Pool, event: &ProviderEvent) -> Result<Ingest, sqlx::E
     // id is the fallback for events that predate us attaching one.
     let call: Option<CallRow> = resolve_call(&mut tx, event).await?;
 
-    let Some((call_id, session_id, status_raw, price_per_min, answered_at)) = call else {
+    let Some((call_id, session_id, status_raw, price_per_min, answered_at, by_minute)) = call
+    else {
         // Kept, not dropped: an event for a call we cannot find is either a replay of
         // something that was purged or a call placed outside this system, and "we saw it"
         // is what an audit needs. Only ids and types — no payload, no numbers.
@@ -150,7 +151,7 @@ pub async fn apply(pool: &Pool, event: &ProviderEvent) -> Result<Ingest, sqlx::E
             };
             let ended = new_state.is_terminal().then_some(event.occurred_at);
             let duration = match (answered, ended) {
-                (Some(a), Some(e)) => Some((e - a).num_seconds().max(0) as i32),
+                (Some(a), Some(e)) => Some(pricing::billable_seconds(e - a, by_minute)),
                 _ => None,
             };
 
@@ -244,13 +245,14 @@ pub async fn apply(pool: &Pool, event: &ProviderEvent) -> Result<Ingest, sqlx::E
     Ok(outcome)
 }
 
-/// `(call id, session id, status, quoted price/min, answered_at)`.
+/// `(call id, session id, status, quoted price/min, answered_at, network sold per started minute)`.
 type CallRow = (
     Uuid,
     Uuid,
     String,
     Option<Decimal>,
     Option<chrono::DateTime<Utc>>,
+    bool,
 );
 
 async fn resolve_call(
@@ -293,7 +295,8 @@ async fn fetch_call(
     id: Uuid,
 ) -> Result<Option<CallRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, session_id, status, quoted_price_per_min, answered_at
+        "SELECT id, session_id, status, quoted_price_per_min, answered_at,
+                quoted_per_started_minute IS NOT NULL
          FROM voip_calls WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
@@ -306,7 +309,8 @@ async fn fetch_call_by_leg(
     leg: &LegId,
 ) -> Result<Option<CallRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, session_id, status, quoted_price_per_min, answered_at
+        "SELECT id, session_id, status, quoted_price_per_min, answered_at,
+                quoted_per_started_minute IS NOT NULL
          FROM voip_calls WHERE $1 = ANY(provider_leg_ids) FOR UPDATE",
     )
     .bind(leg.as_str())
@@ -437,8 +441,18 @@ async fn settle(
 ) -> Result<(), sqlx::Error> {
     // A call that never connected owes nothing, whatever the clock says.
     let credits = if final_state == CallState::Completed {
-        let price = price_per_min.unwrap_or(Decimal::ZERO);
-        pricing::settle_credits(price, duration_secs.max(0) as u64)
+        // Read here, so no caller can settle a call and forget it. NULL: quoted before the
+        // rule, charged by the second as it was quoted.
+        let per_started: Option<Decimal> =
+            sqlx::query_scalar("SELECT quoted_per_started_minute FROM voip_calls WHERE id = $1")
+                .bind(call_id)
+                .fetch_one(&mut **tx)
+                .await?;
+        pricing::credits_ceil(pricing::owed_with_started_minutes(
+            price_per_min.unwrap_or(Decimal::ZERO),
+            per_started.unwrap_or(Decimal::ZERO),
+            duration_secs.max(0) as u64,
+        ))
     } else {
         0
     };
@@ -469,8 +483,11 @@ pub async fn complete_and_settle(pool: &Pool, call_id: Uuid) -> Result<(), sqlx:
         "UPDATE voip_calls
             SET status = 'completed', ring_deadline_at = NULL, updated_at = now(),
                 ended_at = COALESCE(ended_at, now()),
-                duration_seconds = COALESCE(duration_seconds, GREATEST(0,
-                    EXTRACT(EPOCH FROM (COALESCE(ended_at, now()) - answered_at)))::int, 0)
+                duration_seconds = COALESCE(duration_seconds, (
+                    SELECT CASE WHEN quoted_per_started_minute IS NULL THEN FLOOR(s)
+                                ELSE CEIL(s) END
+                      FROM (SELECT GREATEST(0, EXTRACT(EPOCH FROM
+                                (COALESCE(ended_at, now()) - answered_at))) AS s) e)::int, 0)
           WHERE id = $1 AND status NOT IN ('completed', 'failed')
           RETURNING session_id, quoted_price_per_min, duration_seconds",
     )
@@ -491,7 +508,30 @@ pub async fn complete_and_settle(pool: &Pool, call_id: Uuid) -> Result<(), sqlx:
     tx.commit().await
 }
 
-/// The VoIP housekeeping loop: end overrunning calls, then close orphaned holds.
+/// How long before its limit a call is ended. The network is charged per started minute: a
+/// call ended just past the limit would pay for one minute more than it was allowed.
+const CAP_LEAD_SECS: i64 = 15;
+
+/// End calls that reach their maximum duration, checked often enough that none goes past it.
+/// Its own loop: the housekeeping one asks the carrier questions and can take a while.
+pub async fn run_duration_reaper(state: crate::AppState, batch: i64) {
+    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticker.tick().await;
+        let (Some(pool), Some(provider)) = (state.pool.as_ref(), state.telephony.as_deref()) else {
+            continue;
+        };
+        match reap_overrunning_calls(pool, provider, batch).await {
+            Ok(0) => {}
+            Ok(n) => tracing::warn!(count = n, "ended calls at their maximum duration"),
+            Err(e) => tracing::error!(error = %e, "voip duration reaper failed"),
+        }
+    }
+}
+
+/// The VoIP housekeeping loop: calls nobody closed, then orphaned holds. Ending calls that
+/// reach their limit is [`run_duration_reaper`], which cannot wait for this one.
 ///
 /// Both jobs exist because a webhook is not a guarantee. A provider that never sends the
 /// hangup — or a process that died mid-transaction — leaves a call that is live in our
@@ -576,13 +616,6 @@ pub async fn run_sweep(state: crate::AppState, interval: std::time::Duration, ba
                 Err(e) => tracing::error!(error = %e, "voip consent timeout sweep failed"),
             }
 
-            match reap_overrunning_calls(pool, provider, batch).await {
-                Ok(0) => {}
-                Ok(n) => tracing::warn!(count = n, "ended calls past their maximum duration"),
-                Err(e) => tracing::error!(error = %e, "voip duration reaper failed"),
-            }
-
-            // After the reaper: it asks the carrier questions, and ending a call cannot wait.
             match crate::voip::capture::settle_recordings(pool, provider, batch).await {
                 Ok(0) => {}
                 Ok(n) => tracing::info!(count = n, "settled phone recordings"),
@@ -855,10 +888,12 @@ pub async fn reap_overrunning_calls(
          WHERE c.status IN ('answered', 'bridged', 'ending')
            AND c.answered_at IS NOT NULL
            AND c.answered_at < now() - make_interval(mins => COALESCE(s.max_call_minutes, 60))
+                                     + make_interval(secs => $2)
          ORDER BY c.answered_at
          LIMIT $1",
     )
     .bind(limit.clamp(1, 200))
+    .bind(CAP_LEAD_SECS as f64)
     .fetch_all(pool)
     .await?;
 
@@ -939,16 +974,18 @@ const ENDING_GRACE_SECS: i64 = 180;
 /// long since stopped the clock. The call DID connect (`answered_at` is set), so it is
 /// completed and billed for the time it was answered, never released for free.
 pub async fn close_stuck_ending_calls(pool: &Pool, limit: i64) -> Result<Vec<Uuid>, sqlx::Error> {
-    /// `(call, session, quoted price, answered_at, ending since)`.
+    /// `(call, session, quoted price, answered_at, ending since, per started minute)`.
     type EndingRow = (
         Uuid,
         Uuid,
         Option<Decimal>,
         chrono::DateTime<Utc>,
         chrono::DateTime<Utc>,
+        bool,
     );
     let rows: Vec<EndingRow> = sqlx::query_as(
-        "SELECT id, session_id, quoted_price_per_min, answered_at, updated_at
+        "SELECT id, session_id, quoted_price_per_min, answered_at, updated_at,
+                quoted_per_started_minute IS NOT NULL
            FROM voip_calls
           WHERE status = 'ending' AND answered_at IS NOT NULL
             AND updated_at < now() - make_interval(secs => $1)
@@ -961,13 +998,13 @@ pub async fn close_stuck_ending_calls(pool: &Pool, limit: i64) -> Result<Vec<Uui
     .await?;
 
     let mut closed = Vec::new();
-    for (call_id, session_id, price, answered_at, ending_since) in rows {
+    for (call_id, session_id, price, answered_at, ending_since, by_minute) in rows {
         let mut tx = pool.begin().await?;
         // The call ended when we asked for the hangup (the row has not moved since), not
         // when this sweep noticed: billing to the sweep clock would charge the customer
         // for the grace period and the sweep interval on top of the real call.
         let now = ending_since.max(answered_at);
-        let duration = (now - answered_at).num_seconds().max(0) as i32;
+        let duration = pricing::billable_seconds(now - answered_at, by_minute);
         // Guarded on the state, so a hangup webhook that lands meanwhile wins and this
         // becomes a no-op rather than a second settlement.
         let moved = sqlx::query(
@@ -1489,6 +1526,88 @@ mod tests {
             880,
             "1000 - 120 actually used; the other 180 held came back"
         );
+    }
+
+    /// Production, 22 Dec 2026: 31 s to Spain on Standard, billed 60 s by the carrier.
+    #[tokio::test]
+    async fn the_network_part_is_charged_by_the_started_minute_only_if_quoted_so() {
+        for (per_started, elapsed_ms, seconds, credits) in [
+            (Some("0.040563"), 31_000, 31, 5),
+            (Some("0.040563"), 60_000, 60, 6),
+            // Into the second minute by a fraction: the carrier counts two.
+            (Some("0.040563"), 60_400, 61, 10),
+            // Quoted before the rule existed: by the second, as agreed.
+            (None, 31_000, 31, 3),
+            (None, 60_400, 60, 6),
+        ] {
+            let Some(f) = setup(1000, "0.050463").await else {
+                eprintln!("skipping — no DATABASE_URL");
+                return;
+            };
+            sqlx::query("UPDATE voip_calls SET quoted_per_started_minute = $2 WHERE id = $1")
+                .bind(f.call)
+                .bind(per_started.map(|p| p.parse::<Decimal>().unwrap()))
+                .execute(&f.pool)
+                .await
+                .unwrap();
+            reservation::reserve(&f.pool, f.org, f.call, f.session, None, 60)
+                .await
+                .unwrap();
+            let answered_at = Utc::now() - chrono::Duration::seconds(120);
+            let mut a = f.event("a", ProviderEventKind::Answered);
+            a.occurred_at = answered_at;
+            apply(&f.pool, &a).await.unwrap();
+            let mut h = f.event(
+                "h",
+                ProviderEventKind::Hangup {
+                    cause: FailureReason::Unmapped,
+                },
+            );
+            h.occurred_at = answered_at + chrono::Duration::milliseconds(elapsed_ms);
+            apply(&f.pool, &h).await.unwrap();
+            let got: (Option<i32>, i32) = sqlx::query_as(
+                "SELECT duration_seconds, credits_consumed FROM voip_calls WHERE id = $1",
+            )
+            .bind(f.call)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                got,
+                (Some(seconds), credits),
+                "{per_started:?} {elapsed_ms} ms"
+            );
+            assert_eq!(
+                balance(&f.pool, f.org).await,
+                1000 - i64::from(credits) as i32
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_is_ended_before_its_limit_starts_another_minute() {
+        let Some(f) = setup(1000, "0.05").await else {
+            eprintln!("skipping — no DATABASE_URL");
+            return;
+        };
+        let provider =
+            crate::telephony::mock::MockTelephonyProvider::new(b"x", chrono::Duration::minutes(5));
+        // No settings row: the limit is 60 minutes.
+        for (answered_secs_ago, ended) in [(3500, "answered"), (3590, "ending")] {
+            sqlx::query(
+                "UPDATE voip_calls SET status = 'answered',
+                        answered_at = now() - make_interval(secs => $2) WHERE id = $1",
+            )
+            .bind(f.call)
+            .bind(f64::from(answered_secs_ago))
+            .execute(&f.pool)
+            .await
+            .unwrap();
+            reap_overrunning_calls(&f.pool, &provider, 200)
+                .await
+                .unwrap();
+            assert_eq!(status(&f.pool, f.call).await, ended);
+        }
     }
 
     #[tokio::test]

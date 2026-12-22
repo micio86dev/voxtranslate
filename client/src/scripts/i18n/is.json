@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "Kallandi auðkenni",
   "phoneCallerIdPlaceholder": "Sjálfgefið fyrir stofnun",
   "phonePricePerMinute": "{price} á mínútu",
+  "phoneStartedMinute": "Þar af {price} fyrir hverja byrjaða mínútu; afgangurinn á sekúndu.",
   "phoneCallButton": "Hringja",
   "phoneDialingButton": "Hringi…",
   "phoneMicRequired": "Leyfðu aðgangi að hljóðnemara til að hringja.",

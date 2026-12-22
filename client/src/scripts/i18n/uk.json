@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "ID виклику",
   "phoneCallerIdPlaceholder": "За замовчуванням організації",
   "phonePricePerMinute": "{price} за хвилину",
+  "phoneStartedMinute": "З них {price} за кожну розпочату хвилину; решта посекундно.",
   "phoneCallButton": "Зателефонувати",
   "phoneDialingButton": "Зателефонуємо…",
   "phoneMicRequired": "Дозвольте доступ до мікрофона для здійснення виклику.",

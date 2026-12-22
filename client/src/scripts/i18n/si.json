@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "ඇමතුම්කරු ID",
   "phoneCallerIdPlaceholder": "සංවිධානයේ පෙරනිමි",
   "phonePricePerMinute": "{price} ක්/මිනිත්තුව",
+  "phoneStartedMinute": "මෙයින් {price} ආරම්භ වූ සෑම මිනිත්තුවකටම; ඉතිරිය තත්පර අනුව.",
   "phoneCallButton": "ඇමතුම",
   "phoneDialingButton": "ඇමතුම්…",
   "phoneMicRequired": "මෙම ඇමතුම සඳහා මයික්‍රොෆෝනයට ප්‍රවේශය ලබා දෙන්න.",

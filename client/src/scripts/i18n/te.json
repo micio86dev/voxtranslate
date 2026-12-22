@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "కాల్ ఐడి",
   "phoneCallerIdPlaceholder": "సంస్థ డిఫాల్ట్",
   "phonePricePerMinute": "{price} ప్రతి నిమిషానికి",
+  "phoneStartedMinute": "ఇందులో {price} ప్రారంభమైన ప్రతి నిమిషానికి; మిగిలినది సెకను చొప్పున.",
   "phoneCallButton": "కాల్",
   "phoneDialingButton": "కాల్ చేస్తోంది…",
   "phoneMicRequired": "ఈ కాల్ చేయడానికి మైక్రోఫోన్ యాక్సెస్ అనుమతించండి.",

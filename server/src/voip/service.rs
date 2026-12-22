@@ -856,7 +856,8 @@ pub async fn reprice_after_fallback(
     let margin = margin_policy(cfg).ok()?;
     let recording = recording_status != "none";
     let cost = provider_cost(cfg, &rate, fallback_engine, recording);
-    let new_price = margin.price_per_minute(cost.total()).ok()?;
+    let new_quote = pricing::quote(&margin, cost.clone(), 1).ok()?;
+    let new_price = new_quote.price_per_minute;
 
     if new_price > old_price {
         return Some(FallbackReprice {
@@ -869,6 +870,9 @@ pub async fn reprice_after_fallback(
     let updated = sqlx::query(
         "UPDATE voip_calls
          SET engine_id = $2, quoted_price_per_min = $3, provider_cost_quote = $5,
+             -- Never above what was agreed, and never introduced on a call quoted without it.
+             quoted_per_started_minute = CASE WHEN quoted_per_started_minute IS NOT NULL
+                 THEN LEAST(quoted_per_started_minute, $6) END,
              updated_at = now()
          WHERE id = $1
            AND engine_id = $4
@@ -880,6 +884,7 @@ pub async fn reprice_after_fallback(
     .bind(new_price)
     .bind(requested_engine_id)
     .bind(crate::voip::cost::cost_quote(&cost))
+    .bind(new_quote.per_started_minute())
     .execute(pool)
     .await
     .ok()?;
@@ -1006,9 +1011,11 @@ pub async fn dial(
              quoted_price_per_min, recording_status, transcription_status,
              ai_analysis_requested, attempt_key, quote_snapshot,
              recording_reason, transcription_reason, ai_analysis_reason,
-             ai_summary_requested, ai_sentiment_requested, provider_cost_quote)
+             ai_summary_requested, ai_sentiment_requested, provider_cost_quote,
+             quoted_per_started_minute)
          VALUES ($1, $2, $3, $4, $22, $5, $6, 'outbound', $7, $8, $9, $10, $11, $12, $13, $14,
-                 'created', $15, $16, $17, $18, $19, $20, $21, $23, $24, $25, $26, $27, $28, $29, $30)
+                 'created', $15, $16, $17, $18, $19, $20, $21, $23, $24, $25, $26, $27, $28, $29, $30,
+                 $31)
          ON CONFLICT (org_id, attempt_key) WHERE attempt_key IS NOT NULL DO NOTHING
          RETURNING id",
     )
@@ -1046,6 +1053,7 @@ pub async fn dial(
     .bind(intent.ai_analysis && opts.ai_summary && world.org.ai_summary_enabled)
     .bind(intent.ai_analysis && opts.ai_sentiment && world.org.ai_sentiment_enabled)
     .bind(crate::voip::cost::cost_quote(&quote.cost))
+    .bind(quote.per_started_minute())
     .fetch_optional(&mut *tx)
     .await?;
     // `None` = a concurrent request with the same attempt key inserted first and the unique
@@ -1164,6 +1172,7 @@ fn quote_snapshot(opts: &DialOptions, quote: &Quote, world: &DialWorld) -> serde
             .map(|r| pricing::breakdown(quote, r.raw_cost_per_minute).lines()),
         "engine_id": opts.engine_id,
         "price_per_minute": quote.price_per_minute.to_string(),
+        "per_started_minute": quote.per_started_minute().to_string(),
         "estimated_minutes": quote.estimated_minutes,
         "reserve_credits": quote.reserve_credits,
         "rate": {
@@ -1541,6 +1550,12 @@ mod tests {
         // Quoted high, as "premium" would have been — deliberately above what "standard"
         // (the fallback below) will recompute to, so a real downward reprice is exercised.
         let call = fresh_call(&pool, "premium", "0.1000", "answered").await;
+        // Agreed at less than the fallback would work out to: it must not go up.
+        sqlx::query("UPDATE voip_calls SET quoted_per_started_minute = 0.005 WHERE id = $1")
+            .bind(call)
+            .execute(&pool)
+            .await
+            .unwrap();
 
         let fallback = engine(0.0018); // "standard"'s shape from `engine()`, its own cost
         let c = reprice_cfg();
@@ -1578,9 +1593,15 @@ mod tests {
             "billing must follow the engine that actually served the call"
         );
         assert_eq!(stored_price, expected_price);
+        let network: Option<Decimal> =
+            sqlx::query_scalar("SELECT quoted_per_started_minute FROM voip_calls WHERE id = $1")
+                .bind(call)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(network, Some("0.005".parse().unwrap()));
 
-        // `voip::webhook::settle` charges exactly `pricing::settle_credits(quoted_price_per_min,
-        // duration)`, reading the row directly — so proving the stored price is now the
+        // `voip::webhook::settle` prices the call from this row and its duration alone — so proving the stored price is now the
         // fallback's price IS proving settlement charges it.
         let old_price: Decimal = "0.1000".parse().unwrap();
         let settled_at_new_price = pricing::settle_credits(stored_price, 480);

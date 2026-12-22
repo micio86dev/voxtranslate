@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "หมายเลขโทรออก",
   "phoneCallerIdPlaceholder": "ค่าเริ่มต้นขององค์กร",
   "phonePricePerMinute": "{price} ต่อหนึ่งนาที",
+  "phoneStartedMinute": "ในจำนวนนี้ {price} คิดต่อทุกนาทีที่เริ่ม ส่วนที่เหลือคิดเป็นวินาที",
   "phoneCallButton": "โทร",
   "phoneDialingButton": "กำลังโทร…",
   "phoneMicRequired": "อนุญาตการเข้าถึงไมโครโฟนเพื่อทำการโทร",

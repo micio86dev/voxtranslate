@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "ID tal‑siddan",
   "phoneCallerIdPlaceholder": "Predefiniti tal‑organizzazzjoni",
   "phonePricePerMinute": "{price} għal minuta",
+  "phoneStartedMinute": "Minnhom {price} għal kull minuta mibdija; il-bqija bis-sekonda.",
   "phoneCallButton": "Siddan",
   "phoneDialingButton": "Siddan…",
   "phoneMicRequired": "Ħeġġi l‑mikrofonn biex tissiddan dan il‑siddan.",

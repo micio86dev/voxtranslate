@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "Zəng edən ID",
   "phoneCallerIdPlaceholder": "Təşkilatın standartı",
   "phonePricePerMinute": "{price} dəqiqəlik",
+  "phoneStartedMinute": "Bunun {price} hissəsi hər başlanan dəqiqə üçün, qalanı saniyə ilə hesablanır.",
   "phoneCallButton": "Zəng edin",
   "phoneDialingButton": "Zəng edilir…",
   "phoneMicRequired": "Bu zəngi etmək üçün mikrofon girişinə icazə verin.",

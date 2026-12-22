@@ -1263,7 +1263,11 @@ pub async fn serve() {
             tokio::spawn(crate::voip::service::log_usage_shape(provider));
         }
         let interval = Duration::from_secs(60);
-        tracing::info!("VoIP duration reaper + settlement sweep enabled (every 60s)");
+        tracing::info!("VoIP duration reaper (every 5s) + settlement sweep (every 60s) enabled");
+        tokio::spawn(crate::voip::webhook::run_duration_reaper(
+            state.clone(),
+            100,
+        ));
         tokio::spawn(crate::voip::webhook::run_sweep(
             state.clone(),
             interval,

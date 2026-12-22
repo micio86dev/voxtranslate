@@ -71,3 +71,5 @@ All units run inline: they share `voip/webhook.rs`, `voip/routes.rs` and the das
 - 22 Dec, user: "Ne devo guadagnare sempre almeno un 20% anche sulle chiamate Voip e suoi servizi come per il resto". Calls already hold a
   20% margin floor; numbers were cost + 20% (16.7% margin). Default now 25% (20% margin), production variable set with the user's yes.
 - The site derived phone prices from meeting rates (0.0090 shown, 0.0099 charged). `GET /api/engines` now publishes `phone`, and the site copies it.
+- 22 Dec, user: "si" to charging the network and the audio transport per started minute, and to releasing server, dashboard and then the
+  site. Migration 085 keeps the agreed part on the call; calls quoted before it stay by the second. Recording stays by the second.

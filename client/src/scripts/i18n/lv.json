@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "Zvana ID",
   "phoneCallerIdPlaceholder": "Organizācijas noklusējums",
   "phonePricePerMinute": "{price} uz minūti",
+  "phoneStartedMinute": "No tā {price} par katru iesākto minūti; pārējais pa sekundēm.",
   "phoneCallButton": "Zvanīt",
   "phoneDialingButton": "Zvana…",
   "phoneMicRequired": "Atļaujiet mikrofonu piekļuvi, lai veiktu šo zvanīšanu.",

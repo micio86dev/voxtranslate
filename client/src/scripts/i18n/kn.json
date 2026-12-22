@@ -828,6 +828,7 @@
   "phoneCallerIdLabel": "ಕರೆ ಮಾಡುವವರ ID",
   "phoneCallerIdPlaceholder": "ಸಂಸ್ಥೆಯ ಡೀಫಾಲ್ಟ್",
   "phonePricePerMinute": "{price} ಪ್ರತಿ ನಿಮಿಷ",
+  "phoneStartedMinute": "ಇದರಲ್ಲಿ {price} ಪ್ರಾರಂಭವಾದ ಪ್ರತಿ ನಿಮಿಷಕ್ಕೆ; ಉಳಿದದ್ದು ಸೆಕೆಂಡಿನ ಲೆಕ್ಕದಲ್ಲಿ.",
   "phoneCallButton": "ಕರೆ",
   "phoneDialingButton": "ಕರೆ ಮಾಡಲಾಗುತ್ತಿದೆ…",
   "phoneMicRequired": "ಈ ಕರೆ ಮಾಡಲು ಮೈಕ್ರೋಫೋನ್ ಪ್ರವೇಶವನ್ನು ಅನುಮತಿಸಿ.",
