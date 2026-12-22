@@ -33,6 +33,7 @@ use std::time::Duration;
 use tokio::sync::mpsc::Receiver;
 use uuid::Uuid;
 
+use crate::db::Pool;
 use crate::deepgram::SpeakerCtx;
 use crate::engine::{EngineRegistry, SessionDeps, SessionOutcome, TranslationEngine};
 use crate::rooms::{Peer, PeerTx, Visibility, OUT_CHANNEL_CAP, PHONE_PEER_ID_PREFIX};
@@ -86,7 +87,7 @@ impl LiveCalls {
     pub fn park(&self, leg: PendingLeg) {
         self.pending
             .lock()
-            .expect("live calls poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(leg.call_id, leg);
     }
 
@@ -95,7 +96,7 @@ impl LiveCalls {
     pub fn take(&self, call_id: Uuid) -> Option<PendingLeg> {
         self.pending
             .lock()
-            .expect("live calls poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&call_id)
     }
 
@@ -104,7 +105,10 @@ impl LiveCalls {
     /// The ticket is minted against these two, and minting must not consume the leg — the
     /// socket that redeems the ticket is what claims it.
     pub fn peek(&self, call_id: Uuid) -> Option<(String, String)> {
-        let m = self.pending.lock().expect("live calls poisoned");
+        let m = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         m.get(&call_id).map(|l| (l.room.clone(), l.peer_id.clone()))
     }
 
@@ -115,7 +119,10 @@ impl LiveCalls {
     }
 
     pub fn len(&self) -> usize {
-        self.pending.lock().expect("live calls poisoned").len()
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -385,6 +392,69 @@ async fn reprice_fallback(
              keeping the original quote"
         ),
     }
+}
+
+/// Every phone call's room is named with this prefix and a random id.
+pub const PHONE_ROOM_PREFIX: &str = "ph-";
+
+/// The call behind a phone room, as a browser joining that room needs to know it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhoneRoom {
+    pub call_id: Uuid,
+    pub org_id: Uuid,
+    /// The tier the call is priced and translated on. Not the joiner's to choose.
+    pub engine_id: String,
+    pub live: bool,
+}
+
+/// Look up the call a room belongs to. `None` for any room that is not a phone call's, which
+/// includes one a person happened to name `ph-…` themselves.
+pub async fn phone_room(pool: &Pool, room: &str) -> Result<Option<PhoneRoom>, sqlx::Error> {
+    if !room.starts_with(PHONE_ROOM_PREFIX) {
+        return Ok(None);
+    }
+    let row: Option<(Uuid, Uuid, String, bool)> = sqlx::query_as(
+        "SELECT c.id, c.org_id, c.engine_id, c.status NOT IN ('completed', 'failed')
+           FROM voip_calls c JOIN call_sessions s ON s.id = c.session_id
+          WHERE s.room = $1 AND s.kind = 'phone'
+          ORDER BY c.started_at DESC LIMIT 1",
+    )
+    .bind(room)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(call_id, org_id, engine_id, live)| PhoneRoom {
+        call_id,
+        org_id,
+        engine_id,
+        live,
+    }))
+}
+
+/// Whether `user_id` belongs to the organisation, in any role.
+pub async fn is_org_member(pool: &Pool, org_id: Uuid, user_id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM organization_members WHERE org_id = $1 AND user_id = $2)",
+    )
+    .bind(org_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Why a browser may not enter a phone room, as the code its client shows.
+///
+/// The room name used to be the whole key: anyone holding it could listen in on a customer's
+/// telephone call. Now it takes a member of the organisation that placed the call. The one
+/// exception is a deployment that offers video, where the recipient is INVITED by a signed
+/// link and arrives without an account.
+pub fn refuse_phone_room(room: &PhoneRoom, is_member: bool, video: bool) -> Option<&'static str> {
+    if !room.live {
+        return Some("call_ended");
+    }
+    if !is_member && !video {
+        return Some("not_a_member");
+    }
+    None
 }
 
 /// Take the phone leg out of its room and tell the room it is over.

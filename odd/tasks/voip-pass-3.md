@@ -26,7 +26,7 @@ then 0.25.0 / 1.72.0 for T10-T12. Runner: `cargo test`, vitest, `astro check`, P
 - [x] T4 (S4) provider cost from Telnyx detail records, learned rates, destination margin alert (migration 079)
 - [x] T5 (S5) one price breakdown everywhere, margin guardrail per destination
 - [x] T6 (S6) remove Enhanced from phone surfaces
-- [ ] T7 (S7) operator audio in the dashboard
+- [x] T7 (S7) operator audio in the dashboard; phone rooms are members-only and the call pays
 - [ ] T8 (S8) consent evidence
 - [ ] T9 (S6) analytics
 - [ ] T10 (S9) numbers
@@ -52,3 +52,7 @@ All units run inline: they share `voip/webhook.rs`, `voip/routes.rs` and the das
   recording live under other record types: probed by name only, priced from configuration until their shape is seen.
 - T5: the 22 Dec figures were consistent; the words were not. "Destination" is what the customer pays (0.0211 x 1.375 = 0.0290), the
   37.5% markup covers the whole call. Pinned by `the_production_quote_reconciles_line_by_line`.
+- T7 closed two holes found on the way: anyone holding a phone room's name could join the call, and the operator was metered on
+  their personal balance on top of the organisation's per-minute price. Both pinned by
+  `only_the_calling_organisation_enters_a_phone_room_and_the_call_is_what_pays`.
+- Age and terms consent is still required to speak in a room; the dialer now asks for it in place instead of failing.
